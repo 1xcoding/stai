@@ -14,6 +14,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "local_agent.py"
 
+# CI на Windows: консоль в cp1252, а сообщения и имена тестов — по-русски
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+print(f"python {sys.version.split()[0]} on {sys.platform}")
+
 FAILED: list = []
 PASSED = 0
 
@@ -23,10 +32,11 @@ def check(name):
         global PASSED
         try:
             fn()
-        except Exception:
+        except BaseException:
             FAILED.append(name)
             print(f"FAIL  {name}")
             traceback.print_exc()
+            sys.stdout.flush()
         else:
             PASSED += 1
             print(f"ok    {name}")
