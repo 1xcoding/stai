@@ -4069,7 +4069,22 @@ def check_disk_space(P: Dict[str, Path], need_bytes: int) -> None:
         pass
 
 
+def setup_stdio() -> None:
+    """UTF-8 на стандартных потоках — до argparse и любого вывода.
+
+    На Windows консоль/пайп по умолчанию cp1251/cp1252, и `--help` с русским
+    текстом падал с UnicodeEncodeError ещё до того, как main() успевал
+    перенастроить потоки.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    setup_stdio()
     ap = argparse.ArgumentParser(
         prog="local_agent.py",
         description="Локальный движок LLM (llama.cpp) + ИИ-агент в стиле Claude Code. "
@@ -4101,11 +4116,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="не ставить зависимости и не прописывать команду stai")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     args = ap.parse_args(argv)
-
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-    except Exception:
-        pass
 
     # цвета и маскот включаем ДО первого вывода, иначе --no-color не действует
     enable_vt_mode()

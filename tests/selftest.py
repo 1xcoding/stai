@@ -159,6 +159,16 @@ def _():
     compile(M.LAUNCHER_TEMPLATE, "<launcher>", "exec")
 
 
+@check("--help works on a non-UTF8 console (cp1252)")
+def _():
+    import os
+    import subprocess
+    env = dict(os.environ, PYTHONIOENCODING="cp1252")
+    res = subprocess.run([sys.executable, str(TARGET), "--help"],
+                         capture_output=True, env=env, timeout=120)
+    assert res.returncode == 0, res.stderr.decode("utf-8", "replace")[-800:]
+
+
 @check("frozen helpers exist")
 def _():
     assert callable(M.app_dir) and callable(M.main_script_path)
