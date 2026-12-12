@@ -14,6 +14,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / "local_agent.py"
 
+# CI на Windows: консоль в cp1252, а сообщения и имена тестов — по-русски
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+print(f"python {sys.version.split()[0]} on {sys.platform}")
+
 FAILED: list = []
 PASSED = 0
 
@@ -23,10 +32,11 @@ def check(name):
         global PASSED
         try:
             fn()
-        except Exception:
+        except BaseException:
             FAILED.append(name)
             print(f"FAIL  {name}")
             traceback.print_exc()
+            sys.stdout.flush()
         else:
             PASSED += 1
             print(f"ok    {name}")
@@ -45,9 +55,9 @@ def load_module():
 M = load_module()
 
 
-@check("version is 2.x")
+@check("version is 2.1")
 def _():
-    assert M.VERSION.startswith("2."), M.VERSION
+    assert M.VERSION.startswith("2.1"), M.VERSION
 
 
 @check("parse_tool_calls: basic")
@@ -175,11 +185,233 @@ def _():
     assert M.app_dir().is_dir()
 
 
-@check("single-file build in releases/2.0 matches root")
+@check("single-file build in releases/2.1 matches root")
 def _():
-    single = ROOT / "releases" / "2.0" / "local_agent.py"
-    assert single.is_file(), "нет releases/2.0/local_agent.py"
+    single = ROOT / "releases" / "2.1" / "local_agent.py"
+    assert single.is_file(), "нет releases/2.1/local_agent.py"
     assert single.read_bytes() == TARGET.read_bytes(), "single-file сборка устарела"
+
+
+@check("json parser tolerates single quotes / trailing commas")
+def _():
+    for src in ["<tool_call>{'name': 'read_file', 'arguments': {'path': 'a'}}</tool_call>",
+                '<tool_call>{"name":"read_file","arguments":{"path":"a",}}</tool_call>']:
+        clean, calls = M.parse_tool_calls(src, ["read_file"])
+        assert len(calls) == 1 and calls[0].name == "read_file", (src, calls)
+        assert calls[0].args == {"path": "a"}, calls[0].args
+
+
+@check("unclosed tool_call keeps trailing text")
+def _():
+    clean, calls = M.parse_tool_calls(
+        '<tool_call>{"name":"read_file","arguments":{"path":"a"}} ХВОСТ', ["read_file"])
+    assert len(calls) == 1
+    assert clean.strip() == "ХВОСТ", repr(clean)
+
+
+@check("config validation fixes broken types")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        P = M.home_paths(Path(td) / "h")
+        M.ensure_dirs(P)
+        P["config"].write_text('{"ctx":"много","threads":"abc","approve":"нет"}', encoding="utf-8")
+        cfg = M.load_config(P)
+        assert cfg["ctx"] == 0 and cfg["threads"] == 0 and cfg["approve"] is False, cfg
+
+
+@check("broken config is backed up")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        P = M.home_paths(Path(td) / "h")
+        M.ensure_dirs(P)
+        P["config"].write_text("{oops", encoding="utf-8")
+        M.load_config(P)
+        assert P["config"].with_suffix(".json.broken").is_file()
+
+
+@check("write_file refuses directories and preserves CRLF")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "d").mkdir()
+        (root / "w.txt").write_bytes(b"a\r\nb\r\n")
+        j = M.UndoJournal(root / "undo")
+        t = M.AgentTools(root, j, approve=False)
+        okd, msg = t.t_write(path="d", content="x")
+        assert not okd, msg
+        okw, _ = t.t_write(path="w.txt", content="c\nd\n")
+        assert okw
+        assert b"\r\n" in (root / "w.txt").read_bytes()
+
+
+@check("undo restores deleted file and folder")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "f.txt").write_text("data", encoding="utf-8")
+        (root / "dir").mkdir()
+        (root / "dir" / "x.py").write_text("x = 1\n", encoding="utf-8")
+        j = M.UndoJournal(root / "undo")
+        t = M.AgentTools(root, j, approve=False)
+        t.new_turn()
+        assert t.t_delete(path="f.txt")[0]
+        assert t.t_delete(path="dir", recursive=True)[0]
+        j.flush()
+        assert j.undo_last() == 2
+        assert (root / "f.txt").read_text(encoding="utf-8") == "data"
+        assert (root / "dir" / "x.py").is_file()
+
+
+@check("sandbox blocks paths outside workdir")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "proj"
+        root.mkdir()
+        j = M.UndoJournal(Path(td) / "undo")
+        t = M.AgentTools(root, j, approve=False, sandbox=True)
+        ok_, msg = t.t_read(path="../../etc/passwd")
+        assert not ok_, msg
+        ok_, msg = t.t_write(path="../escape.txt", content="x")
+        assert not ok_, msg
+
+
+@check("23+ tools registered")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        j = M.UndoJournal(Path(td) / "undo")
+        t = M.AgentTools(Path(td), j, approve=False)
+        assert len(t.tools) >= 27, len(t.tools)
+
+
+@check("search_code ranks and finds")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "a.py").write_text("def important_thing():\n    pass\n", encoding="utf-8")
+        (root / "b.txt").write_text("nothing here\n", encoding="utf-8")
+        hits = M.search_code(root, "important_thing")
+        assert hits and hits[0].line == 1, hits
+
+
+@check("project_profile detects python project")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+        (root / "tests").mkdir()
+        prof = M.project_profile(root)
+        assert any("Python" in k for k in prof.kinds), prof.kinds
+        assert prof.has_tests
+
+
+@check("secrets_scan finds a token and ignores clean code")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "bad.py").write_text("KEY = 'sk-" + "a" * 28 + "'\n", encoding="utf-8")
+        (root / "good.py").write_text("print('hi')\n", encoding="utf-8")
+        found = M.scan_secrets(root)
+        assert len(found) == 1 and found[0].pattern.startswith("OpenAI"), found
+
+
+@check("memory remember/read roundtrip")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        P = {"home": Path(td)}
+        assert M.append_memory(P, "проект на Python")
+        mem = M.read_memory(P)
+        assert "проект на Python" in mem
+        assert M.parse_memory_bullets(mem)
+
+
+@check("sessions save/load/list roundtrip")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        P = {"home": Path(td)}
+        msgs = [{"role": "user", "content": "привет"},
+                {"role": "assistant", "content": "здравствуйте"}]
+        M.save_session(P, "20260101-000000-00001", msgs, {"x": 1})
+        loaded = M.load_session(P, "20260101-000000-00001")
+        assert loaded == msgs
+        assert any(s["id"] == "20260101-000000-00001" for s in M.list_sessions(P))
+
+
+@check("fit_messages respects budget and avoids leading tool")
+def _():
+    msgs = [{"role": "user", "content": "a" * 4000},
+            {"role": "assistant", "content": "b" * 4000},
+            {"role": "tool", "content": "c" * 4000},
+            {"role": "user", "content": "short"}]
+    out, dropped = M.fit_messages(msgs, 600)
+    assert dropped > 0
+    assert out and out[0]["role"] != "tool", out
+
+
+@check("diff helpers")
+def _():
+    d = M.unified_diff_text("a\nb\n", "a\nc\n", "f.txt")
+    assert "-b" in d and "+c" in d
+    assert M.diff_stats("a\nb\n", "a\nc\n") == (1, 1)
+    assert "изменений нет" in M.diff_preview("a\n", "a\n")
+
+
+@check("git helpers do not crash without repo")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        assert not M.git_available(Path(td))
+        info = M.git_info(Path(td))
+        assert info["ok"] is False
+
+
+@check("scaffold templates")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        n = M.scaffold_template("python-cli", "demo-app", Path(td))
+        assert n >= 4
+        assert (Path(td) / "pyproject.toml").is_file()
+        assert (Path(td) / "src" / "demo_app" / "cli.py").is_file()
+
+
+@check("run_tests detects pytest project")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "requirements.txt").write_text("", encoding="utf-8")
+        (root / "tests").mkdir()
+        (root / "tests" / "test_ok.py").write_text("def test_a():\n    assert 1 == 1\n",
+                                                   encoding="utf-8")
+        assert M.detect_test_runner(root) == "pytest"
+
+
+@check("validate_config clamps temperature")
+def _():
+    cfg = {"temperature": 99, "flash_attn": "maybe", "extra_args": "x"}
+    fixes = M.validate_config(cfg)
+    assert fixes and cfg["temperature"] == 0.2 and cfg["flash_attn"] == "auto"
+    assert cfg["extra_args"] == []
+
+
+@check("check_dangerous flags rm -rf /")
+def _():
+    assert M.check_dangerous("rm -rf / --no-preserve-root")
+    assert M.check_dangerous("git push --force origin main")
+    assert not M.check_dangerous("ls -la")
+
+
+@check("export_markdown")
+def _():
+    md = M.export_markdown([{"role": "user", "content": "привет"},
+                            {"role": "assistant", "content": "ответ"}])
+    assert "Пользователь" in md and "Агент" in md and "привет" in md
+
+
+@check("todo_write normalizes statuses")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        j = M.UndoJournal(Path(td) / "undo")
+        t = M.AgentTools(Path(td), j, approve=False)
+        ok_, _msg = t.t_todo(todos=[{"content": "a", "status": "completed"}, "просто строка"])
+        assert ok_ and len(t.todos) == 2
 
 
 def main():
