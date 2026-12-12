@@ -16,8 +16,9 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
+    # email/http.cookiejar НЕ исключаем: их тянет urllib.request при импорте
     excludes=["tkinter", "unittest", "pydoc_data", "test", "lib2to3", "pdb",
-              "distutils", "setuptools", "pip", "email", "http.cookiejar"],
+              "distutils", "setuptools", "pip"],
     noarchive=False,
     optimize=1,
 )
