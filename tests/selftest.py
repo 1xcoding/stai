@@ -55,9 +55,9 @@ def load_module():
 M = load_module()
 
 
-@check("version is 2.1")
+@check("version is 2.2")
 def _():
-    assert M.VERSION.startswith("2.1"), M.VERSION
+    assert M.VERSION.startswith("2.2"), M.VERSION
 
 
 @check("parse_tool_calls: basic")
@@ -185,10 +185,10 @@ def _():
     assert M.app_dir().is_dir()
 
 
-@check("single-file build in releases/2.1 matches root")
+@check("single-file build in releases/2.2 matches root")
 def _():
-    single = ROOT / "releases" / "2.1" / "local_agent.py"
-    assert single.is_file(), "нет releases/2.1/local_agent.py"
+    single = ROOT / "releases" / "2.2" / "local_agent.py"
+    assert single.is_file(), "нет releases/2.2/local_agent.py"
     assert single.read_bytes() == TARGET.read_bytes(), "single-file сборка устарела"
 
 
@@ -275,12 +275,12 @@ def _():
         assert not ok_, msg
 
 
-@check("23+ tools registered")
+@check("29+ tools registered")
 def _():
     with tempfile.TemporaryDirectory() as td:
         j = M.UndoJournal(Path(td) / "undo")
         t = M.AgentTools(Path(td), j, approve=False)
-        assert len(t.tools) >= 27, len(t.tools)
+        assert len(t.tools) >= 29, len(t.tools)
 
 
 @check("search_code ranks and finds")
@@ -412,6 +412,142 @@ def _():
         t = M.AgentTools(Path(td), j, approve=False)
         ok_, _msg = t.t_todo(todos=[{"content": "a", "status": "completed"}, "просто строка"])
         assert ok_ and len(t.todos) == 2
+
+
+@check("readonly blocks writes, deletes and shell")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        j = M.UndoJournal(td / "undo")
+        t = M.AgentTools(td, j, approve=False)
+        t.readonly = True
+        blocked = 0
+        for fn in (lambda: t.t_write(path="x.txt", content="x"),
+                   lambda: t.t_delete(path="."),
+                   lambda: t.t_shell(command="echo hi"),
+                   lambda: t.t_mkdir(path="newdir")):
+            try:
+                fn()
+            except PermissionError:
+                blocked += 1
+        assert blocked == 3, blocked
+        assert t.t_delete(path=".")[0] is False  # корень рабочей папки не удаляется
+        t.t_read(path=".")
+        assert not (td / "x.txt").exists()
+        t.readonly = False
+        ok_, _msg = t.t_write(path="x.txt", content="x\n")
+        assert ok_
+
+
+@check("apply_edits is atomic")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        j = M.UndoJournal(td / "undo")
+        t = M.AgentTools(td, j, approve=False)
+        (td / "a.txt").write_text("one\n", encoding="utf-8")
+        (td / "b.txt").write_text("two\n", encoding="utf-8")
+        ok_, _msg = t.t_multi_edit(edits=[
+            {"path": "a.txt", "old_string": "one", "new_string": "ONE"},
+            {"path": "b.txt", "old_string": "missing", "new_string": "X"},
+        ])
+        assert not ok_
+        assert (td / "a.txt").read_text(encoding="utf-8") == "one\n"
+
+
+@check("session id is sanitized (no traversal)")
+def _():
+    sid = M.safe_session_id("../../etc/passwd")
+    assert "/" not in sid and ".." not in sid, sid
+    assert sid
+    with tempfile.TemporaryDirectory() as td:
+        P = {"home": Path(td)}
+        p = M.save_session(P, "../evil", [{"role": "user", "content": "x"}])
+        assert p.parent == M.sessions_dir(P), p
+
+
+@check("download keeps complete .part and checks sha")
+def _():
+    import hashlib
+    import http.server
+    import threading
+    data = b"payload" * 500
+    digest = hashlib.sha256(data).hexdigest()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "f.bin"
+            dest.with_suffix(".bin.part").write_bytes(data)
+            got = M.download(f"http://127.0.0.1:{srv.server_address[1]}/f", dest,
+                             expected_sha256=digest)
+            assert got.exists() and got.read_bytes() == data
+    finally:
+        srv.shutdown()
+
+
+@check("safe extract rejects traversal")
+def _():
+    import zipfile
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        z = td / "bad.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.writestr("../escape.txt", "x")
+        try:
+            M._safe_extract(z, td / "out")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("traversal не заблокирован")
+        assert not (td / "escape.txt").exists()
+
+
+@check("review_diff and auto_fix")
+def _():
+    diff = "--- a/x.py\n+++ b/x.py\n@@ -1 +1,2 @@\n+x = 1\n+print(x)\n"
+    found = M.review_diff(diff)
+    assert any("print" in f for f in found), found
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        p = td / "sloppy.py"
+        p.write_bytes("x = 1   \r\n".encode("utf-8"))
+        plan = M.auto_fix_plan(td, [p], dry_run=False)
+        assert plan, "auto_fix ничего не нашёл"
+        text = p.read_bytes()
+        assert b"\r" not in text and not text.endswith(b" "), text
+
+
+@check("readonly blocks git mutations")
+def _():
+    with tempfile.TemporaryDirectory() as td:
+        j = M.UndoJournal(Path(td) / "undo")
+        t = M.AgentTools(Path(td), j, approve=False)
+        t.readonly = True
+        try:
+            t.t_git(action="commit", message="x")
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("git commit не заблокирован в readonly")
 
 
 def main():

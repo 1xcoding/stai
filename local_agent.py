@@ -81,7 +81,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 # --------------------------------------------------------------------------- #
 
 APP_NAME = "local-agent"
-VERSION = "2.1"
+VERSION = "2.2"
 USER_AGENT = f"{APP_NAME}/{VERSION} (+python urllib)"
 IS_WINDOWS = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
@@ -135,6 +135,8 @@ SYSTEM_PROMPT = """\
   если это возможно.
 - Не удаляй чужие данные без явной просьбы, не запускай необратимых команд.
 - Для задач из нескольких шагов используй todo_write, чтобы отмечать прогресс.
+- Перед сдачей работы полезно прогнать review (ревью diff) и auto_fix (оформление),
+  а синтаксис проверяет lint.
 - Файлы относительны к рабочей папке проекта.
 - Когда задача выполнена, кратко отчитайся: что сделано, какие файлы затронуты,
   что осталось. Не вызывай инструменты в финальном ответе.
@@ -1565,6 +1567,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "api_key": "",      # необязательный ключ для llama-server
     "extra_args": [],   # доп. аргументы llama-server
     "port": 0,          # 0 => свободный порт
+    "readonly": False,  # только чтение: правки запрещены
+    "temperature": 0.2, # температура генерации
+    "auto_lint": False, # автоматический lint после правок
+    "auto_tests": False,  # автоматический запуск тестов после правок
+    "review_diff": False,  # авто-ревью изменений после хода
+    "max_steps": 0,     # 0 => MAX_AGENT_STEPS
+    "no_mascot": False, # отключить маскота и анимации
 }
 
 
@@ -1592,6 +1601,18 @@ def load_config(P: Dict[str, Path]) -> Dict[str, Any]:
     if fixes:
         note("Конфиг исправлен: " + "; ".join(fixes[:6])
              + (f" … ещё {len(fixes) - 6}" if len(fixes) > 6 else ""))
+    # новые ключи, появившиеся в обновлении, сразу попадают в файл,
+    # чтобы пользователь видел все настройки в config.json
+    try:
+        on_disk: Dict[str, Any] = {}
+        if P["config"].is_file():
+            loaded = json.loads(P["config"].read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                on_disk = loaded
+        if any(k not in on_disk for k in DEFAULT_CONFIG):
+            save_config(P, {k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    except Exception:
+        pass
     return cfg
 
 
@@ -1741,10 +1762,17 @@ def new_session_id() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + f"{random.randint(0, 99999):05d}"
 
 
+def safe_session_id(session_id: str) -> str:
+    """Приводит id сессии к безопасному имени файла (без ../ и разделителей)."""
+    sid = re.sub(r"[^\w.-]+", "_", str(session_id or "").strip())[:80].strip("._-")
+    return sid or new_session_id()
+
+
 def save_session(P: Dict[str, Path], session_id: str, messages: List[Dict[str, Any]],
                  meta: Optional[Dict[str, Any]] = None) -> Path:
     """Сохраняет диалог в sessions/<id>.json (атомарно)."""
     d = sessions_dir(P)
+    session_id = safe_session_id(session_id)
     path = d / f"{session_id}.json"
     payload = {
         "id": session_id,
@@ -1792,6 +1820,7 @@ def list_sessions(P: Dict[str, Path], limit: int = 30) -> List[Dict[str, Any]]:
 
 
 def load_session(P: Dict[str, Path], session_id: str) -> Optional[List[Dict[str, Any]]]:
+    session_id = safe_session_id(session_id)
     path = sessions_dir(P) / f"{session_id}.json"
     if not path.is_file():
         return None
@@ -1823,7 +1852,8 @@ def save_profile(P: Dict[str, Path], name: str, cfg: Dict[str, Any]) -> None:
     profiles = load_profiles(P)
     keep = {k: v for k, v in cfg.items()
             if k in ("ctx", "threads", "gpu_layers", "temperature", "flash_attn",
-                     "no_mmap", "api_key", "extra_args")}
+                     "no_mmap", "api_key", "extra_args", "auto_lint", "auto_tests",
+                     "review_diff", "max_steps")}
     profiles[name] = {"saved": datetime.now().isoformat(timespec="seconds"), **keep}
     path = profiles_path(P)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1983,8 +2013,13 @@ SECRET_PATTERNS: List[Tuple[str, str, str]] = [
 ]
 
 DANGEROUS_SHELL: List[Tuple[str, str]] = [
-    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|\*|~)(\s|$)",
-     "рекурсивное удаление корня/дома/всего"),
+    # rm -r … — рекурсивное удаление (даже без -f разрушительно)
+    (r"\brm\s+(-[a-zA-Z]+\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*\s+)",
+     "рекурсивное удаление каталогов"),
+    (r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(/|/\*|~|~/\*?|\*|\.\.?)(\s|$)",
+     "удаление корня/дома/всего"),
+    (r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+[^;|&\n]*(/\*|~\*?/?)\s*($|[;|&])",
+     "удаление за пределами рабочей папки"),
     (r"\bmkfs(\.\w+)?\b", "форматирование файловой системы"),
     (r"\bdd\b[^|;]*\bof=/dev/(sd|nvme|hd|disk)", "запись напрямую на диск"),
     (r">\s*/dev/(sd|nvme|hd|disk)", "запись напрямую на диск"),
@@ -1995,6 +2030,8 @@ DANGEROUS_SHELL: List[Tuple[str, str]] = [
     (r"\bgit\s+push\b[^;|&]*\s(?:--force|--force-with-lease|-f)\b(?!-)", "force-push перезаписывает историю"),
     (r"\bgit\s+reset\s+--hard\b", "потеря незакоммиченных правок"),
     (r"\bgit\s+clean\s+-[a-zA-Z]*[xdf]", "удаление неотслеживаемых файлов"),
+    (r"\bgit\s+checkout\s+--\s+\.", "потеря незакоммиченных правок"),
+    (r"\bgit\s+restore\s+(?:--staged\s+)?\.", "потеря незакоммиченных правок"),
     (r"\bDROP\s+(TABLE|DATABASE)\b", "удаление данных в БД"),
     (r"\bTRUNCATE\s+TABLE\b", "очистка таблицы"),
     (r"\bdel\s+/[sfq].*[A-Za-z]:\\", "рекурсивное удаление на Windows"),
@@ -2329,6 +2366,18 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
         as_bool("approve", True)
     if "no_mmap" in cfg:
         as_bool("no_mmap", False)
+    if "readonly" in cfg:
+        as_bool("readonly", False)
+    if "auto_lint" in cfg:
+        as_bool("auto_lint", False)
+    if "auto_tests" in cfg:
+        as_bool("auto_tests", False)
+    if "review_diff" in cfg:
+        as_bool("review_diff", False)
+    if "max_steps" in cfg:
+        as_int("max_steps", 0, 200, 0)
+    if "no_mascot" in cfg:
+        as_bool("no_mascot", False)
     fa = str(cfg.get("flash_attn") or "auto").lower()
     if fa not in ("auto", "on", "off"):
         fixes.append(f"flash_attn={fa!r} → auto")
@@ -2626,6 +2675,15 @@ def download(
         part.unlink(missing_ok=True)
         have = 0
     if total and have == total and total > 0:
+        # файл уже докачан: контрольная сумма должна считаться по нему, иначе
+        # проверка ниже сравнивала бы хеш пустой строки и удаляла готовый файл
+        if sha is not None:
+            with open(part, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    sha.update(chunk)
         bar.finish(f"  {label}: уже скачано ({fmt_bytes(total)})")
     else:
         if have and sha is not None:
@@ -2696,7 +2754,7 @@ def download(
                 bar.update(have, total or have, speed)
         bar.finish(f"  {C.BGREEN}✔{C.RESET} {label}: скачано ({fmt_bytes(have)})")
 
-    if expected_sha256 and sha is not None and total:
+    if expected_sha256 and sha is not None:
         digest = sha.hexdigest()
         if digest.lower() != expected_sha256.lower():
             part.unlink(missing_ok=True)
@@ -3004,6 +3062,43 @@ def _asset_name_ok(name: str, cand: str) -> bool:
     return n.endswith(".zip") or n.endswith(".tar.gz")
 
 
+def _safe_extract(archive: Path, dest: Path) -> None:
+    """Распаковка zip/tar с защитой от path traversal и опасных элементов.
+
+    Встроенный filter="data" есть не во всех версиях Python (и не спасает zip),
+    поэтому проверяем каждый элемент вручную до записи на диск.
+    """
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+
+    def _target(name: str) -> Path:
+        t = (dest / name).resolve()
+        if t != dest and dest not in t.parents:
+            raise RuntimeError(f"Архив содержит небезопасный путь: {name}")
+        return t
+
+    if str(archive).lower().endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            for info in z.infolist():
+                _target(info.filename)
+                mode = info.external_attr >> 16
+                if mode and (mode & 0o170000) == 0o120000:  # symlink в zip
+                    raise RuntimeError(f"Архив содержит символическую ссылку: {info.filename}")
+            z.extractall(dest)
+        return
+    with tarfile.open(archive, "r:*") as t:
+        members = []
+        for m in t.getmembers():
+            _target(m.name)
+            if m.issym() or m.islnk():
+                # ссылки внутри архива тоже могут вести наружу — просто пропускаем
+                continue
+            if not (m.isfile() or m.isdir()):
+                continue
+            members.append(m)
+        t.extractall(dest, members=members)
+
+
 def _release_assets(api_json: dict) -> List[dict]:
     assets = api_json.get("assets") or []
     return [a for a in assets if isinstance(a, dict) and a.get("browser_download_url")]
@@ -3082,7 +3177,11 @@ def install_llamacpp_auto(P: Dict[str, Path], token: str = "") -> LlamaInstall:
 
     archive = P["tmp"] / asset_name
     note(f"Скачиваю → {archive.parent}")
-    download(asset_url, archive, label=asset_name[-26:], headers=hf_headers(token))
+    # токен HF нужен только на huggingface.co; на GitHub-ассеты его не отправляем
+    gh_headers = None
+    if "huggingface.co" in asset_url:
+        gh_headers = hf_headers(token)
+    download(asset_url, archive, label=asset_name[-26:], headers=gh_headers)
 
     bin_dir = P["bin"]
     if bin_dir.exists():
@@ -3090,16 +3189,7 @@ def install_llamacpp_auto(P: Dict[str, Path], token: str = "") -> LlamaInstall:
     bin_dir.mkdir(parents=True, exist_ok=True)
     note("Распаковываю…")
     try:
-        if asset_name.endswith(".zip"):
-            with zipfile.ZipFile(archive) as z:
-                z.extractall(bin_dir)
-        else:
-            with tarfile.open(archive, "r:gz") as t:
-                # фильтр «data» закрывает path traversal и опасные спецфайлы
-                if hasattr(tarfile, "data_filter"):
-                    t.extractall(bin_dir, filter="data")
-                else:
-                    t.extractall(bin_dir)
+        _safe_extract(archive, bin_dir)
     finally:
         archive.unlink(missing_ok=True)
 
@@ -3164,15 +3254,7 @@ def manual_install(P: Dict[str, Path]) -> LlamaInstall:
                 dest = P["bin"]
                 shutil.rmtree(dest, ignore_errors=True)
                 dest.mkdir(parents=True, exist_ok=True)
-                if path.name.endswith(".zip"):
-                    with zipfile.ZipFile(path) as z:
-                        z.extractall(dest)
-                else:
-                    with tarfile.open(path, "r:gz") as t:
-                        if hasattr(tarfile, "data_filter"):
-                            t.extractall(dest, filter="data")
-                        else:
-                            t.extractall(dest)
+                _safe_extract(path, dest)
                 _fix_permissions(dest)
             else:
                 target_dir = P["bin"] / "manual"
@@ -3637,7 +3719,9 @@ class AgentTools:
                  on_approve: Optional[Callable[[str, str], bool]] = None,
                  on_event: Optional[Callable[[str], None]] = None,
                  home: Optional[Path] = None, sandbox: bool = False,
-                 max_result: int = MAX_TOOL_RESULT) -> None:
+                 max_result: int = MAX_TOOL_RESULT,
+                 auto_lint: bool = False, auto_tests: bool = False,
+                 review_diff: bool = False) -> None:
         self.workdir = workdir.resolve()
         self.journal = journal
         self.approve = approve
@@ -3652,6 +3736,11 @@ class AgentTools:
         self.notes = ProjectNotes(memory_paths({"home": Path(home)} if home else
                                               {"home": self.workdir / ".stai"})["notes"]) if True else None
         self.deleted: List[Path] = []
+        # «умные режимы»: проверки сразу после правок
+        self.auto_lint = bool(auto_lint)
+        self.auto_tests = bool(auto_tests)
+        self.review_diff = bool(review_diff)
+        self.dirty_files: List[Path] = []      # файлы, изменённые в текущем ходе
         self.tools: Dict[str, Tool] = {}
         self._register()
 
@@ -3663,6 +3752,7 @@ class AgentTools:
             self.journal.group = self.group
         except Exception:
             pass
+        self.dirty_files = []
 
     def _resolve(self, p: str) -> Path:
         if not p or not str(p).strip():
@@ -3678,6 +3768,18 @@ class AgentTools:
                 f"разрешает только {self.workdir}.")
         return resolved
 
+    def _mark_dirty(self, p: Path) -> None:
+        """Запоминает файл, изменённый в этом ходе, для авто-проверок."""
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp.suffix.lower() in (".md", ".txt", ".json", ".toml", ".yml", ".yaml") and not self.auto_tests:
+            # текстовые файлы не нагружаем лint'ом, но всё равно храним для отчёта
+            pass
+        if rp not in self.dirty_files:
+            self.dirty_files.append(rp)
+
     def _rel(self, p: Path) -> str:
         try:
             return str(p.relative_to(self.workdir)).replace("\\", "/") or "."
@@ -3685,7 +3787,12 @@ class AgentTools:
             return str(p)
 
     def _gate(self, desc: str, body: str, write: bool) -> bool:
-        if not (self.approve and write) or self.readonly:
+        # readonly важнее всего: ни одна пишущая операция не проходит
+        if write and self.readonly:
+            raise PermissionError(
+                "Режим «только чтение» (--readonly): изменения файлов и команд запрещены. "
+                "Снять ограничение: /ask (с подтверждениями) или /yes (без подтверждений).")
+        if not (self.approve and write):
             return True
         return self.on_approve(desc, body)
 
@@ -3838,6 +3945,19 @@ class AgentTools:
                      "name": {"type": "string"},
                      "path": {"type": "string"},
                  }, "required": ["template"]}, self.t_scaffold, write=True))
+        add(Tool("auto_fix", "Умное улучшение файлов: убрать хвостовые пробелы, нормализовать "
+                             "переводы строк, финальный перевод строки, табы→пробелы (Python). "
+                             "action=check — только отчёт.", 
+                 {"type": "object", "properties": {
+                     "path": {"type": "string", "description": "файл или папка"},
+                     "action": {"type": "string", "description": "check|fix"},
+                 }}, self.t_auto_fix, write=True))
+        add(Tool("review", "Ревью diff: ищет отладочные print, TODO, длинные строки, "
+                           "секреты, конфликтные маркеры, опасные except. action=staged — по staged.",
+                 {"type": "object", "properties": {
+                     "target": {"type": "string", "description": "путь, каталог или 'staged'/'all'"},
+                     "limit": {"type": "integer"},
+                 }}, self.t_review))
         add(Tool("secrets_scan", "Найти потенциальные секреты (ключи, токены, пароли) в проекте.",
                  {"type": "object", "properties": {
                      "path": {"type": "string"},
@@ -3905,6 +4025,8 @@ class AgentTools:
 
     def t_scaffold(self, template: str = "", name: str = "", path: str = "",
                    **_: Any) -> Tuple[bool, str]:
+        if self.readonly:
+            raise PermissionError("Режим «только чтение»: разворачивание шаблона запрещено.")
         if not template:
             return False, "Укажи template: " + ", ".join(TEMPLATES)
         dest = self._resolve(path or ".")
@@ -3915,6 +4037,69 @@ class AgentTools:
         except (ValueError, OSError) as e:
             return False, str(e)
         return True, f"Создано файлов: {n} в {self._rel(dest)} (шаблон {template})."
+
+    def t_auto_fix(self, path: str = "", action: str = "fix", **_: Any) -> Tuple[bool, str]:
+        if self.readonly and (action or "").strip().lower() not in ("check", "dry", "dry-run", "проверка"):
+            raise PermissionError("Режим «только чтение»: исправления запрещены (action=check — отчёт).")
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        dry = (action or "fix").strip().lower() in ("check", "dry", "dry-run", "проверка")
+        plan = auto_fix_plan(base, self._walk_files(base), dry_run=dry)
+        if not plan:
+            return True, "Файлов с проблемами не найдено — код уже аккуратный."
+        lines = [f"{'Проверено' if dry else 'Исправлено'} файлов: {len(plan)}"]
+        for rel, fixes in plan[:60]:
+            try:
+                shown = str(rel.relative_to(self.workdir)).replace("\\", "/")
+            except ValueError:
+                shown = str(rel)
+            lines.append(f"  {shown}: {', '.join(fixes)}")
+        if len(plan) > 60:
+            lines.append(f"  … и ещё {len(plan) - 60} файлов")
+        if not dry:
+            for rel, _fixes in plan:
+                self._mark_dirty(rel)
+        return True, "\n".join(lines)
+
+    def t_review(self, target: str = "", limit: int = 40, **_: Any) -> Tuple[bool, str]:
+        """Ревью изменений: git-diff (staged/unstaged) или статический обзор файлов."""
+        try:
+            lim = max(1, min(int(limit or 40), 200))
+        except (TypeError, ValueError):
+            lim = 40
+        raw = (target or "").strip()
+        mode = raw.lower()
+        if mode in ("staged", "cached", "index", "--cached"):
+            return self._review_from_diff(git_diff(self.workdir, staged=True), lim)
+        if not raw or mode in ("all", "unstaged"):
+            if git_available(self.workdir):
+                return self._review_from_diff(git_diff(self.workdir, staged=False), lim)
+            raw = "."
+        elif mode == ".":
+            raw = "."
+        try:
+            base = self._resolve(raw)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        findings = review_files(base, self._walk_files(base), lim)
+        return self._review_text(findings, lim)
+
+    def _review_from_diff(self, diff: str, lim: int) -> Tuple[bool, str]:
+        if not (diff or "").strip():
+            return True, "Изменений нет — ревью нечего проверять."
+        return self._review_text(review_diff(diff, lim), lim)
+
+    @staticmethod
+    def _review_text(findings: List[str], lim: int) -> Tuple[bool, str]:
+        if not findings:
+            return True, "Замечаний нет — изменения выглядят аккуратно."
+        out = [f"Замечаний: {len(findings)}"]
+        out.extend(findings[:lim])
+        if len(findings) > lim:
+            out.append(f"… ещё {len(findings) - lim}")
+        return False, "\n".join(out)
 
     def t_info(self, path: str = "", hash: bool = False, **_: Any) -> Tuple[bool, str]:
         try:
@@ -4011,6 +4196,8 @@ class AgentTools:
 
     def t_copy(self, source: str = "", destination: str = "", overwrite: bool = False,
                **_: Any) -> Tuple[bool, str]:
+        if self.readonly:
+            raise PermissionError("Режим «только чтение»: копирование запрещено.")
         try:
             src = self._resolve(source)
             dst = self._resolve(destination)
@@ -4033,6 +4220,7 @@ class AgentTools:
                     self.journal.record("copy_path", dst, "edit")
             else:
                 self.journal.record("copy_path", dst, "create")
+            self._mark_dirty(dst)
             if src.is_dir():
                 if dst.exists():
                     shutil.rmtree(dst)
@@ -4047,6 +4235,8 @@ class AgentTools:
 
     def t_move(self, source: str = "", destination: str = "", overwrite: bool = False,
                **_: Any) -> Tuple[bool, str]:
+        if self.readonly:
+            raise PermissionError("Режим «только чтение»: перемещение запрещено.")
         try:
             src = self._resolve(source)
             dst = self._resolve(destination)
@@ -4070,6 +4260,7 @@ class AgentTools:
                 else:
                     dst.unlink()
             shutil.move(str(src), str(dst))
+            self._mark_dirty(dst)
         except OSError as e:
             return False, f"Не удалось переместить: {e}"
         return True, f"Перемещено: {self._rel(src)} → {self._rel(dst)}."
@@ -4086,6 +4277,11 @@ class AgentTools:
                            "хочешь удалить её со всем содержимым.")
         if p.parent == p:
             return False, "Отказ: корень файловой системы не удаляется."
+        if p.resolve() == self.workdir.resolve():
+            return False, ("Отказ: это корень рабочей папки — удалять её целиком нельзя. "
+                           "Удаляй конкретные файлы/подпапки.")
+        if self.readonly:
+            raise PermissionError("Режим «только чтение»: удаление запрещено.")
         body = f"{p}\n" + ("(рекурсивно)" if p.is_dir() else "")
         if not self._gate(f"УДАЛИТЬ {self._rel(p)}", body, True):
             return False, "Пользователь отклонил удаление."
@@ -4111,6 +4307,8 @@ class AgentTools:
         return True, f"Удалён {self._rel(p)}. Для отката: /undo."
 
     def t_mkdir(self, path: str = "", **_: Any) -> Tuple[bool, str]:
+        if self.readonly:
+            raise PermissionError("Режим «только чтение»: создание папок запрещено.")
         try:
             p = self._resolve(path)
         except (PermissionError, ValueError) as e:
@@ -4126,22 +4324,54 @@ class AgentTools:
         return True, f"Создана папка {self._rel(p)}."
 
     def t_multi_edit(self, edits: Any = None, **_: Any) -> Tuple[bool, str]:
+        """Несколько точных замен за один вызов.
+
+        Патч атомарный: сначала проверяются все правки, и только если каждая
+        применима — выполняется запись. Иначе ничего не меняется.
+        """
         if not isinstance(edits, list) or not edits:
             return False, "edits должен быть непустым массивом {path, old_string, new_string}."
-        ok_count = 0
-        results: List[str] = []
+        checks: List[str] = []
         for i, e in enumerate(edits, 1):
             if not isinstance(e, dict):
-                results.append(f"{i}. пропущено: не объект")
-                continue
+                return False, f"Правка {i}: ожидался объект {{path, old_string, new_string}}."
             path = str(e.get("path") or "")
             old = str(e.get("old_string") or "")
             new = str(e.get("new_string") or "")
             all_ = bool(e.get("replace_all"))
-            ok_, msg = self.t_edit(path=path, old_string=old, new_string=new, replace_all=all_)
+            if not path.strip():
+                return False, f"Правка {i}: не указан path."
+            if not old:
+                return False, f"Правка {i}: пустой old_string."
+            if old.replace("\r\n", "\n") == new.replace("\r\n", "\n"):
+                return False, f"Правка {i}: old_string и new_string совпадают."
+            try:
+                p = self._resolve(path)
+            except (PermissionError, ValueError) as ex:
+                return False, f"Правка {i}: {ex}"
+            if not p.is_file():
+                return False, f"Правка {i}: файл не найден — {self._rel(p)}"
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            except OSError as ex:
+                return False, f"Правка {i}: не читается {self._rel(p)}: {ex}"
+            cnt = text.count(old.replace("\r\n", "\n"))
+            if cnt == 0:
+                return False, f"Правка {i}: фрагмент не найден в {self._rel(p)}"
+            if cnt > 1 and not all_:
+                return False, (f"Правка {i}: фрагмент встречается {cnt} раз в {self._rel(p)} — "
+                               "уточните old_string или replace_all=true")
+            checks.append(f"  {i}. {self._rel(p)}: ок ({cnt if all_ else 1} замена)")
+        ok_count = 0
+        results: List[str] = []
+        for i, e in enumerate(edits, 1):
+            ok_, msg = self.t_edit(path=str(e.get("path") or ""),
+                                   old_string=str(e.get("old_string") or ""),
+                                   new_string=str(e.get("new_string") or ""),
+                                   replace_all=bool(e.get("replace_all")))
             results.append(f"{i}. {'OK' if ok_ else 'ОШИБКА'}: {msg}")
             ok_count += 1 if ok_ else 0
-        return ok_count > 0 and ok_count == len(edits), "\n".join(results)
+        return ok_count == len(edits), "\n".join(results)
 
     def t_git(self, action: str = "", args: str = "", message: str = "",
               **_: Any) -> Tuple[bool, str]:
@@ -4149,6 +4379,9 @@ class AgentTools:
         wd = self.workdir
         if not act:
             return False, "Укажи action (status/diff/log/…)."
+        read_only_actions = {"status", "diff", "log", "show", "branch", "remote", "blame"}
+        if self.readonly and act not in read_only_actions:
+            raise PermissionError(f"Режим «только чтение»: git {act} запрещён.")
         if act == "init":
             code, out = run_git(["init"], wd)
             return code == 0, out or "git init выполнен."
@@ -4355,6 +4588,7 @@ class AgentTools:
             data = self._write_text_preserve(p, content)
         except OSError as e:
             return False, f"Не удалось записать {self._rel(p)}: {e}"
+        self._mark_dirty(p)
         nlines = data.count("\n") + (0 if data.endswith("\n") else 1)
         return True, (f"{'Перезаписан' if existed else 'Создан'} {self._rel(p)} "
                       f"({nlines} строк, {fmt_bytes(len(data.encode()))}).")
@@ -4402,12 +4636,17 @@ class AgentTools:
                 f.write(new_text)
         except OSError as e:
             return False, f"Не удалось записать {self._rel(p)}: {e}"
+        self._mark_dirty(p)
         added, removed = diff_stats(text, new_text.replace("\r\n", "\n"))
         self.notes.add("edit", f"{self._rel(p)}: +{added}/-{removed}", self._rel(p))
         return True, (f"Изменён {self._rel(p)} (замен: {cnt if replace_all else 1}, "
                       f"+{added}/-{removed} строк).")
 
     def t_patch(self, patch: str = "", **_: Any) -> Tuple[bool, str]:
+        if self.readonly:
+            raise PermissionError(
+                "Режим «только чтение»: применение патча запрещено. "
+                "Снять ограничение: /readonly off, /ask или /yes.")
         hunks = parse_patch(patch)
         if not hunks:
             return False, "Не удалось разобрать патч. Нужны строки --- a/file, +++ b/file и @@."
@@ -4449,6 +4688,7 @@ class AgentTools:
             except OSError as e:
                 results.append(f"{self._rel(p)}: ОШИБКА записи: {e}")
                 continue
+            self._mark_dirty(p)
             added, removed = diff_stats(old, new)
             results.append(f"{self._rel(p)}: применено ({len(h.hunks)} ханков, +{added}/-{removed})")
             self.notes.add("patch", f"{self._rel(p)}: +{added}/-{removed}", self._rel(p))
@@ -4559,6 +4799,10 @@ class AgentTools:
         except (TypeError, ValueError):
             to = SHELL_TIMEOUT
         to = max(5, min(to, 1800))
+        if self.readonly:
+            raise PermissionError(
+                "Режим «только чтение» (--readonly): выполнение команд запрещено. "
+                "Снять ограничение: /readonly off, /ask или /yes.")
         risks = check_dangerous(command)
         if risks:
             warn(f"Опасная команда: {'; '.join(risks)}")
@@ -5110,10 +5354,15 @@ HELP_TEXT = f"""
   {C.CYAN}/deps [install]{C.RESET}   зависимости: проверка / установка недостающих
   {C.CYAN}/stat{C.RESET}             статистика кода: строки, файлы, расширения
   {C.CYAN}/health{C.RESET}           полный отчёт: профиль, git, тесты, секреты
+  {C.CYAN}/improve [фокус]{C.RESET}  режим улучшения: агент сам анализирует и улучшает проект
   {C.CYAN}/export [файл]{C.RESET}    выгрузить диалог в Markdown
   {C.CYAN}/template <имя> [папка]{C.RESET}  шаблон проекта (python-cli, web-static, …)
   {C.CYAN}/cwd <путь>{C.RESET}       сменить рабочую папку агента
+  {C.CYAN}/fix [путь|--check]{C.RESET}  авто-исправление оформления (хвостовые пробелы, CRLF, табы)
+  {C.CYAN}/review [staged|путь]{C.RESET}  статическое ревью изменений (print, TODO, секреты, eval…)
+  {C.CYAN}/modes [lint|tests|review on|off]{C.RESET}  умные режимы после правок
   {C.CYAN}/yes{C.RESET} | {C.CYAN}/ask{C.RESET}    разрешать правки/команды без вопросов / с вопросами
+  {C.CYAN}/readonly [off]{C.RESET}  режим «только чтение»: запрет любых правок
 {C.BOLD}Память и сессии:{C.RESET}
   {C.CYAN}/memory [факт]{C.RESET}    показать память или запомнить факт
   {C.CYAN}/notes [фильтр]{C.RESET}   журнал находок агента по проекту
@@ -5163,6 +5412,15 @@ class ChatSession:
                f"оболочки {'подтверждаются пользователем' if self.tools.approve else 'выполняются сразу'}).")
         if self.tools.sandbox:
             env += "\nПесочница: разрешены только пути внутри рабочей папки."
+        if self.tools.readonly:
+            env += ("\nРежим только-чтения: правки и команды запрещены — предлагай изменения "
+                    "текстом, а не инструментами записи.")
+        smart = [n for n, on in (("авто-lint", self.tools.auto_lint),
+                                 ("авто-тесты", self.tools.auto_tests),
+                                 ("ревью diff", self.tools.review_diff)) if on]
+        if smart:
+            env += ("\nУмные режимы после правок: " + ", ".join(smart)
+                    + ". Не удивляйся автоматическим отчётам в истории.")
         base = SYSTEM_PROMPT.replace("{tools}", names) + env
         # память проекта — то, что пользователь просил помнить всегда
         mem = parse_memory_bullets(read_memory({"home": self._home()}))
@@ -5285,10 +5543,12 @@ class ChatSession:
         self._trim_history()
         step = 0
         retries = 0
+        max_steps = int(self.cfg.get("max_steps") or 0) or MAX_AGENT_STEPS
         while True:
             step += 1
-            if step > MAX_AGENT_STEPS:
-                warn(f"Достигнут лимит {MAX_AGENT_STEPS} шагов агента. /new — начать заново.")
+            if step > max_steps:
+                warn(f"Достигнут лимит {max_steps} шагов агента. /new — начать заново "
+                     f"или увеличьте max_steps в config.json.")
                 return
             payload = [{"role": "system", "content": self._sys_prompt}] + self.messages
             try:
@@ -5332,6 +5592,7 @@ class ChatSession:
             # историю пополняем «как есть»: модель должна видеть свои вызовы
             self.messages.append({"role": "assistant",
                                   "content": text if text.strip() else "(вызов инструментов)"})
+            tools_before = list(self.tools.dirty_files)
             for call in calls:
                 label = call.name or "?"
                 args_brief = self._brief_args(call)
@@ -5356,6 +5617,11 @@ class ChatSession:
                     "name": label,
                     "content": f"[{label}: {'OK' if success else 'ОШИБКА'}, {dt:.2f}с]\n{result}",
                 })
+            # умные режимы: проверяем только файлы, изменённые в этом ответе
+            changed = [f for f in self.tools.dirty_files if f not in tools_before]
+            report = self._auto_checks(changed)
+            if report:
+                self.messages.append({"role": "tool", "name": "auto_check", "content": report})
             self._trim_history()
 
 
@@ -5385,6 +5651,48 @@ class ChatSession:
             print(f"  {C.GREY}│ {_clip(ln, 160)}{C.RESET}")
         if len(lines) > max_lines:
             print(f"  {C.GREY}│ … ещё {len(lines) - max_lines} строк{C.RESET}")
+
+    def _auto_checks(self, changed: List[Path]) -> str:
+        """Авто-lint / авто-тесты / ревью изменений после правок агента."""
+        parts: List[str] = []
+        if changed:
+            rels = ", ".join(self.tools._rel(p) for p in changed[:12])
+            if self.tools.auto_lint:
+                bad: List[str] = []
+                for p in changed[:40]:
+                    if p.suffix.lower() == ".py":
+                        try:
+                            compile(p.read_text(encoding="utf-8", errors="replace"), str(p), "exec")
+                        except SyntaxError as e:
+                            bad.append(f"{self.tools._rel(p)}:{e.lineno}: {e.msg}")
+                    elif p.suffix.lower() == ".json":
+                        try:
+                            json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                        except json.JSONDecodeError as e:
+                            bad.append(f"{self.tools._rel(p)}:{e.lineno}: {e.msg}")
+                head = f"[auto-lint: {'проблемы' if bad else 'OK'}] изменено: {rels}"
+                parts.append(head + ("\n" + "\n".join(bad[:20]) if bad else ""))
+                print(f"  {C.GREY}auto-lint: {'✖ ' + str(len(bad)) + ' проблем' if bad else '✔ чисто'}{C.RESET}")
+            if self.tools.auto_tests:
+                res = run_tests(self.tools.workdir, "", 300)
+                if res.runner:
+                    state = "OK" if res.ok else f"ПРОВАЛ (exit {res.code})"
+                    parts.append(f"[auto-tests: {res.runner} {state}, {res.duration:.1f} с]\n"
+                                 + _clip(res.output or "", 4000))
+                    print(f"  {C.GREY}auto-tests: {res.runner} {'✔' if res.ok else '✖'} "
+                          f"({res.duration:.1f} с){C.RESET}")
+            if self.tools.review_diff:
+                try:
+                    diff_text = git_diff(self.tools.workdir) if git_available(self.tools.workdir) else ""
+                except Exception:
+                    diff_text = ""
+                findings = review_diff(diff_text, 30) if diff_text else []
+                if findings:
+                    parts.append("[review: замечания]\n" + "\n".join(findings[:30]))
+                    print(f"  {C.GREY}ревью: {len(findings)} замечаний{C.RESET}")
+                elif diff_text:
+                    print(f"  {C.GREY}ревью: замечаний нет{C.RESET}")
+        return "\n\n".join(parts)
 
     def _maybe_recover(self, e: Exception) -> None:
         msg = str(e).lower()
@@ -5458,18 +5766,41 @@ class ChatSession:
             err("Папка не найдена.")
 
     def _cmd_yes(self) -> None:
+        was_ro = self.tools.readonly
         self.tools.approve = False
         self.tools.readonly = False
         self.cfg["approve"] = False
+        self.cfg["readonly"] = False
         self._sys_prompt = self._build_system_prompt()
         ok("Правки и команды выполняются без подтверждений (в этой сессии).")
+        if was_ro:
+            note("Режим «только чтение» снят — теперь правки разрешены без вопросов.")
 
     def _cmd_ask(self) -> None:
+        was_ro = self.tools.readonly
         self.tools.approve = True
         self.tools.readonly = False
         self.cfg["approve"] = True
+        self.cfg["readonly"] = False
         self._sys_prompt = self._build_system_prompt()
         ok("Правки и команды будут подтверждаться.")
+        if was_ro:
+            note("Режим «только чтение» снят — правки разрешены, но с подтверждением.")
+
+    def _cmd_readonly(self, arg: str = "") -> None:
+        """Включает/выключает режим «только чтение» прямо в чате."""
+        want = (arg or "").strip().lower()
+        turn_on = want not in ("off", "выкл", "0", "no", "нет", "false")
+        self.tools.readonly = turn_on
+        self.cfg["readonly"] = turn_on
+        if turn_on:
+            self.tools.approve = True
+            self.cfg["approve"] = True
+            self._sys_prompt = self._build_system_prompt()
+            ok("Режим «только чтение» включён: правки и команды запрещены (/readonly off — снять).")
+        else:
+            self._sys_prompt = self._build_system_prompt()
+            ok("Режим «только чтение» выключен.")
 
     def _cmd_new(self) -> None:
         if self.messages:
@@ -5520,7 +5851,8 @@ class ChatSession:
             print(f"  {C.GREY}{n.ts}{C.RESET} [{C.CYAN}{n.kind}{C.RESET}] {n.text}")
 
     def _cmd_save(self, arg: str) -> None:
-        sid = arg or self._session_id
+        sid = safe_session_id(arg or self._session_id)
+        self._session_id = sid
         home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
         save_session({"home": home}, sid, self.messages,
                      {"workdir": str(self.tools.workdir), "model": str(self.model_path)})
@@ -5718,6 +6050,89 @@ class ChatSession:
             return
         ok(f"Шаблон {tpl}: создано файлов {n} в {dest}")
 
+    def _cmd_improve(self, arg: str = "") -> None:
+        """Интеллектуальное улучшение: анализирует проект и ставит задачу агенту."""
+        focus = (arg or "").strip()
+        rule("Режим улучшения")
+        prof = project_profile(self.tools.workdir)
+        stats = project_stats(self.tools.workdir)
+        health_lines: List[str] = []
+        lint = self.tools.t_lint()
+        if not lint[0]:
+            health_lines.append("lint: есть синтаксические проблемы (см. ниже)")
+        deps = dependencies_report(self.tools.workdir)
+        missing = [d.name for d in deps if not d.ok]
+        secrets_found = scan_secrets(self.tools.workdir, limit=20)
+        print(prof.as_text())
+        print(stats_as_text(stats, self.tools.workdir))
+        if missing:
+            print(f"  не установлены зависимости: {', '.join(missing[:12])}")
+        if secrets_found:
+            warn(f"потенциальных секретов: {len(secrets_found)} — вынесите их в .env")
+        task = ("Проведи улучшение проекта по лучшим практикам. Работай по шагам: "
+                "1) изучи структуру и ключевые файлы; 2) составь список конкретных улучшений "
+                "(читаемость, обработка ошибок, тесты, документация, безопасность); "
+                "3) исправь самые важные проблемы, не меняя поведения без необходимости; "
+                "4) запусти тесты/линт и отчитайся. ")
+        if focus:
+            task += f"Основной фокус: {focus}. "
+        if secrets_found:
+            task += ("Особое внимание: найдены потенциальные секреты — замени их чтением из "
+                     "переменных окружения и добавь .env.example. ")
+        if not focus:
+            task += ("Предложи и выполни 3-7 улучшений, начиная с самых полезных. "
+                     "Не трогай сгенерированные и чужие файлы (node_modules, venv, dist).")
+        note("Ставлю задачу агенту — он будет править файлы с учётом ваших подтверждений.")
+        self.send(task)
+
+    def _cmd_review(self, arg: str = "") -> None:
+        target = (arg or "").strip() or "all"
+        ok_, out = self.tools.t_review(target=target, limit=60)
+        print(out) if ok_ else warn(out)
+
+    def _cmd_fix(self, arg: str = "") -> None:
+        target = (arg or "").strip() or "."
+        dry = target.endswith(" --check")
+        target = target.replace("--check", "").strip() or "."
+        ok_, out = self.tools.t_auto_fix(path=target, action="check" if dry else "fix")
+        print(out) if ok_ else warn(out)
+        if dry:
+            note("Это только проверка. Применить: /fix (без --check).")
+        else:
+            note("Исправления записаны через инструмент с журналом: /undo вернёт как было.")
+
+    def _cmd_modes(self, arg: str = "") -> None:
+        """Показ и переключение «умных режимов»."""
+        parts = (arg or "").split()
+        if parts:
+            name = parts[0].lower()
+            turn_on = len(parts) < 2 or parts[1].lower() in ("on", "вкл", "1", "true", "да")
+            mapping = {
+                "lint": ("auto_lint", "авто-lint после правок"),
+                "tests": ("auto_tests", "авто-тесты после правок"),
+                "review": ("review_diff", "ревью изменений после хода"),
+            }
+            aliases = {"автолинт": "lint", "тесты": "tests", "ревью": "review",
+                       "auto-lint": "lint", "auto-tests": "tests"}
+            name = aliases.get(name, name)
+            if name not in mapping:
+                err(f"Неизвестный режим {name}. Доступны: lint, tests, review")
+                return
+            attr, human = mapping[name]
+            setattr(self.tools, attr, turn_on)
+            self.cfg[attr] = turn_on
+            ok(f"{human}: {'включён' if turn_on else 'выключен'} (сохраняется в config.json после /save).")
+            return
+        state = {
+            "авто-lint": self.tools.auto_lint,
+            "авто-тесты": self.tools.auto_tests,
+            "ревью изменений": self.tools.review_diff,
+        }
+        print(f"  {C.BOLD}Умные режимы:{C.RESET}")
+        for human, on in state.items():
+            print(f"  {human:<18} {'включён' if on else 'выключен'}")
+        print(f"  {C.GREY}переключение: /modes lint|tests|review [on|off]{C.RESET}")
+
     def _cmd_mascot(self) -> None:
         Mascot.draw_help()
         Mascot.wave()
@@ -5734,6 +6149,15 @@ class ChatSession:
                           "why": why})
         except Exception:
             pass
+        # режимы (умные проверки, readonly) переживают перезапуск
+        try:
+            self.cfg["auto_lint"] = self.tools.auto_lint
+            self.cfg["auto_tests"] = self.tools.auto_tests
+            self.cfg["review_diff"] = self.tools.review_diff
+            self.cfg["readonly"] = self.tools.readonly
+            save_config(home_paths(home), self.cfg)
+        except Exception:
+            pass
 
     def handle_slash(self, line: str) -> None:
         parts = line.strip().split()
@@ -5748,13 +6172,20 @@ class ChatSession:
             "/tools": self._cmd_tools, "/undo": self._cmd_undo, "/history": self._cmd_history,
             "/files": self._cmd_files, "/yes": self._cmd_yes, "/ask": self._cmd_ask,
             "/new": self._cmd_new, "/stats": self._cmd_stats, "/server": self._cmd_server,
+            "/stat": self._cmd_stats_cmd,
             "/notes": lambda: self._cmd_notes(arg), "/save": lambda: self._cmd_save(arg),
             "/sessions": self._cmd_sessions, "/profiles": self._cmd_profiles,
             "/scan": self._cmd_scan, "/secrets": self._cmd_secrets, "/mascot": self._cmd_mascot,
             "/test": self._cmd_test, "/health": self._cmd_health,
+            "/improve": lambda: self._cmd_improve(arg),
+            "/review": lambda: self._cmd_review(arg),
+            "/fix": lambda: self._cmd_fix(arg),
+            "/modes": lambda: self._cmd_modes(arg),
         }
         if cmd in ("/clear",):
-            os.system("cls" if IS_WINDOWS else "clear")
+            if _live_terminal():
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
             return
         if cmd in handlers:
             handlers[cmd]()
@@ -5781,8 +6212,8 @@ class ChatSession:
             self._cmd_export(arg)
         elif cmd == "/template":
             self._cmd_template(arg)
-        elif cmd == "/stat":
-            self._cmd_stats_cmd()
+        elif cmd == "/readonly":
+            self._cmd_readonly(arg)
         elif cmd == "/restart":
             note("Перезапуск сервера: закройте и запустите stai заново (параметры модели "
                  "меняются только при старте).")
@@ -6014,6 +6445,172 @@ def dependencies_report(root: Path) -> List[DepInfo]:
     for name, spec in parse_project_requirements(root):
         ver = installed_version(name)
         out.append(DepInfo(name, spec, ver, ver is not None))
+    return out
+
+
+# --------------------------------------------------- умные режимы и ревью ---
+FIXABLE_EXT = {".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs",
+               ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php",
+               ".md", ".txt", ".json", ".toml", ".yml", ".yaml", ".ini", ".cfg", ".sh",
+               ".css", ".scss", ".html", ".htm", ".sql", ".lua", ".swift"}
+
+
+def auto_fix_plan(base: Path, files: Optional[List[Path]] = None, dry_run: bool = False,
+                  max_files: int = 2000) -> List[Tuple[Path, List[str]]]:
+    """Ищет (и при dry_run=False исправляет) простые дефекты оформления.
+
+    Возвращает [(файл, [что исправлено])]. Исправления безопасные и идемпотентные:
+    хвостовые пробелы, пробелы в табах (Python), финальный перевод строки, CRLF→LF
+    только для явно смешанных файлов.
+    """
+    base = Path(base)
+    pool = files if files is not None else [
+        f for f in base.rglob("*") if f.is_file()]
+    changed: List[Tuple[Path, List[str]]] = []
+    checked = 0
+    for f in pool:
+        if f.suffix.lower() not in FIXABLE_EXT:
+            continue
+        try:
+            if f.stat().st_size > 2_000_000 or f.is_symlink():
+                continue
+        except OSError:
+            continue
+        if any(part in (".git", "node_modules", "__pycache__", ".venv", "venv", "dist",
+                        "build", ".next", "target") for part in f.parts):
+            continue
+        checked += 1
+        if checked > max_files:
+            break
+        try:
+            raw = f.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        fixes: List[str] = []
+        new = text
+        if "\r\n" in new:
+            new2 = new.replace("\r\n", "\n")
+            if new2 != new:
+                fixes.append("CRLF→LF")
+                new = new2
+        lines = new.split("\n")
+        stripped = [ln.rstrip() for ln in lines]
+        if stripped != lines:
+            fixes.append("хвостовые пробелы")
+            lines = stripped
+        if f.suffix.lower() in (".py", ".pyw"):
+            detabbed = [ln.replace("\t", "    ") if ln.startswith(("\t", " ")) else ln for ln in lines]
+            if detabbed != lines:
+                fixes.append("табы→пробелы")
+                lines = detabbed
+        new = "\n".join(lines)
+        if text.endswith("\n") and new.endswith("\n"):
+            pass
+        if new and not new.endswith("\n"):
+            fixes.append("финальный перевод строки")
+            new += "\n"
+        if not fixes or new == text:
+            continue
+        if not dry_run:
+            try:
+                with open(f, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(new)
+            except OSError:
+                continue
+        changed.append((f, fixes))
+    return changed
+
+
+REVIEW_LIMIT_LINE = 160
+REVIEW_RULES: List[Tuple[str, str]] = [
+    (r"^\+.*\bprint\(", "отладочный print в добавленном коде"),
+    (r"^\+.*\bbreakpoint\(\)|^\+.*\bdebugger\b", "точка останова в коде"),
+    (r"^\+.*\bpdb\.set_trace\(", "pdb.set_trace в коде"),
+    (r"^\+.*\bconsole\.log\(", "отладочный console.log"),
+    (r"^\+.*\bTODO\b|^\+.*\bFIXME\b|^\+.*\bXXX\b", "TODO/FIXME в изменениях"),
+    (r"^\+.*except\s*:\s*$|^\+.*except\s+Exception\s*:\s*$", "глушение всех исключений"),
+    (r"^\+.*\bpass\s*$", "пустой pass (заглушка?)"),
+    (r"^\+(?:<<<<<<<|=======|>>>>>>>)", "маркеры конфликта git"),
+    (r"^\+.*(?:api[_-]?key|secret|password|token)\s*=\s*['\"][^'\"]{8,}", "секрет прямо в коде"),
+    (r"^\+.*shell=True", "subprocess с shell=True — риск инъекции"),
+    (r"^\+.*\beval\(|^\+.*\bexec\(", "eval/exec — потенциально опасно"),
+    (r"^\+.*\bos\.system\(", "os.system — используйте subprocess"),
+    (r"^\+.*\bpickle\.loads?\(", "pickle на недоверенных данных"),
+]
+
+
+def review_diff(diff: str, limit: int = 40) -> List[str]:
+    """Статический обзор unified diff: возвращает список замечаний."""
+    out: List[str] = []
+    cur_file = "?"
+    seen: Dict[str, int] = {}
+    long_line_reported = 0
+    for ln in (diff or "").splitlines():
+        if ln.startswith("+++ "):
+            cur_file = ln[4:].strip()
+            if cur_file.startswith("b/"):
+                cur_file = cur_file[2:]
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            for rx, why in REVIEW_RULES:
+                if re.search(rx, ln, re.I):
+                    key = f"{cur_file}:{why}"
+                    if seen.get(key, 0) >= 2:
+                        break
+                    seen[key] = seen.get(key, 0) + 1
+                    snippet = _clip(ln[1:].strip(), 110)
+                    out.append(f"{cur_file}: [{why}] {snippet}")
+                    break
+            if long_line_reported < 5 and len(ln) > REVIEW_LIMIT_LINE:
+                long_line_reported += 1
+                out.append(f"{cur_file}: [очень длинная строка {len(ln)} симв.]")
+        if len(out) >= limit * 3:
+            break
+    return out
+
+
+def review_files(base: Path, files: Optional[List[Path]] = None,
+                 limit: int = 40) -> List[str]:
+    """Быстрый статический обзор файлов без git (README/структура/размеры)."""
+    base = Path(base)
+    pool = files if files is not None else [f for f in base.rglob("*") if f.is_file()]
+    out: List[str] = []
+    for f in pool:
+        if len(out) >= limit * 2:
+            break
+        try:
+            if f.stat().st_size > 1_500_000 or f.is_symlink():
+                continue
+        except OSError:
+            continue
+        if f.suffix.lower() not in (".py", ".js", ".ts", ".go", ".rs", ".java", ".md"):
+            continue
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rel = f
+        try:
+            rel = f.relative_to(base)
+        except ValueError:
+            pass
+        lines = text.splitlines()
+        for i, ln in enumerate(lines[:4000], 1):
+            if len(ln) > 400:
+                out.append(f"{rel}:{i}: [очень длинная строка {len(ln)}]")
+                continue
+            if re.search(r"\b(TODO|FIXME|XXX)\b", ln):
+                out.append(f"{rel}:{i}: [TODO] {_clip(ln.strip(), 100)}")
+            elif f.suffix == ".py" and re.match(r"^\s*except\s*:\s*$|^\s*except\s+Exception\s*:\s*$", ln):
+                out.append(f"{rel}:{i}: [глушение исключений]")
+            if len(out) >= limit * 2:
+                break
     return out
 
 
@@ -6354,6 +6951,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="запретить агенту трогать файлы вне рабочей папки")
     ap.add_argument("--readonly", action="store_true",
                     help="только чтение: запретить любые правки и команды")
+    ap.add_argument("--auto-lint", action="store_true",
+                    help="умный режим: проверять синтаксис изменённых файлов после правок")
+    ap.add_argument("--auto-tests", action="store_true",
+                    help="умный режим: запускать тесты проекта после правок")
+    ap.add_argument("--review-diff", action="store_true",
+                    help="умный режим: делать статическое ревью diff после хода")
+    ap.add_argument("--no-lint", action="store_true",
+                    help="не включать авто-lint из конфига")
+    ap.add_argument("--no-tests", action="store_true",
+                    help="не включать авто-тесты из конфига")
+    ap.add_argument("--improve", nargs="?", const="", default=None, metavar="ФОКУС",
+                    help="задача-улучшение без чата: проанализировать проект и применить улучшения")
+    ap.add_argument("--review", action="store_true",
+                    help="как --improve, но только статическое ревью (без правок)")
     ap.add_argument("--max-result", type=int, default=MAX_TOOL_RESULT,
                     help="предел символов в результате инструмента (по умолчанию 200000)")
     ap.add_argument("--profile", default="", metavar="ИМЯ",
@@ -6374,7 +6985,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.no_color or not _live_terminal() or os.environ.get("NO_COLOR"):
         C.enabled = False
         _colors()
-    Mascot.enabled = not args.no_mascot
+    _early_cfg: Dict[str, Any] = {}
+    try:
+        _hp = resolve_home()
+        if _hp is not None:
+            _early_cfg = json.loads(home_paths(_hp)["config"].read_text(encoding="utf-8"))
+            if not isinstance(_early_cfg, dict):
+                _early_cfg = {}
+    except Exception:
+        _early_cfg = {}
+    Mascot.enabled = not (args.no_mascot or _early_cfg.get("no_mascot"))
     Mascot.tty = bool(_live_terminal()) and Mascot.enabled
 
     banner()
@@ -6437,6 +7057,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg["hf_token"] = args.token
     if args.yes:
         cfg["approve"] = False
+    if args.no_lint:
+        cfg["auto_lint"] = False
+    if args.no_tests:
+        cfg["auto_tests"] = False
+    if args.auto_lint:
+        cfg["auto_lint"] = True
+    if args.auto_tests:
+        cfg["auto_tests"] = True
+    if args.review_diff:
+        cfg["review_diff"] = True
 
     if args.profile:
         prof = apply_profile(P, args.profile)
@@ -6524,14 +7154,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     journal = UndoJournal(P["undo"])
     tools = AgentTools(workdir, journal, approve=bool(cfg.get("approve", True)),
                        home=P["home"], sandbox=bool(args.sandbox),
-                       max_result=max(1000, int(args.max_result or MAX_TOOL_RESULT)))
-    if args.readonly:
+                       max_result=max(1000, int(args.max_result or MAX_TOOL_RESULT)),
+                       auto_lint=bool(cfg.get("auto_lint")),
+                       auto_tests=bool(cfg.get("auto_tests")),
+                       review_diff=bool(cfg.get("review_diff")))
+    if args.readonly or cfg.get("readonly"):
         tools.readonly = True
-        tools.approve = False
+        tools.approve = True
+        cfg["readonly"] = True
+    if args.yes and tools.readonly:
+        warn("--yes и режим «только чтение» противоречат друг другу: побеждает readonly. "
+             "Снять ограничение в чате: /readonly off")
     client = ChatClient(srv.base, cfg.get("api_key", ""),
                         temperature=float(cfg.get("temperature") or args.temperature))
     session = ChatSession(client, tools, cfg, srv, model_path)
     tools.on_approve = session._ask_approval
+
+    # 5.4) бесчатовые режимы улучшения: --review и --improve
+    if args.review and not (args.dry_run or args.prompt):
+        rule("Статическое ревью проекта")
+        report = health_report(workdir)
+        print(report)
+        print()
+        ok_, out = tools.t_review(target=".", limit=80)
+        print(out) if ok_ else warn(out)
+        srv.stop()
+        return 0
+    if args.improve is not None and not (args.dry_run or args.prompt):
+        rule("Режим улучшения (--improve)")
+        session._cmd_improve(args.improve or "")
+        srv.stop()
+        return 0
 
     # 5.5) режим «одна задача и выход» (--dry-run / --prompt)
     if args.dry_run or args.prompt:
@@ -6562,6 +7215,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         extra.append("только чтение")
     note(f"Подтверждения правок: {'ДА' if tools.approve else 'нет (--yes)'} — меняется /yes, /ask"
          + (f"; режим: {', '.join(extra)}" if extra else ""))
+    modes = [n for n, on in (("авто-lint", tools.auto_lint), ("авто-тесты", tools.auto_tests),
+                             ("ревью изменений", tools.review_diff)) if on]
+    if modes:
+        note("Умные режимы: " + ", ".join(modes))
     try:
         repl(session)
     finally:
