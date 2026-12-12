@@ -47,7 +47,11 @@ local_agent.py - локальный движок LLM с ИИ-агентом в �
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
+import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import platform
@@ -77,7 +81,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 # --------------------------------------------------------------------------- #
 
 APP_NAME = "local-agent"
-VERSION = "2.0"
+VERSION = "2.1"
 USER_AGENT = f"{APP_NAME}/{VERSION} (+python urllib)"
 IS_WINDOWS = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
@@ -94,6 +98,10 @@ MAX_TOOL_RESULT = 200_000     # общий предел текста в одно
 MAX_AGENT_STEPS = 60          # максимум итераций агента на один ход
 SHELL_TIMEOUT = 180           # секунд на команду run_shell
 MAX_HISTORY_MESSAGES = 60     # сколько сообщений держим в контексте
+MAX_TOKENS_GUESS = 4          # грубая оценка: символов на токен (для авто-обрезки)
+MAX_SESSIONS = 200            # сколько сессий хранить
+MAX_NOTES = 500               # строк памяти проекта
+DEFAULT_PROFILE = "default"
 
 SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -1570,8 +1578,20 @@ def load_config(P: Dict[str, Path]) -> Dict[str, Any]:
                 for k, v in data.items():
                     if k in cfg:
                         cfg[k] = v
+            else:
+                warn(f"Конфиг {P['config']} повреждён (ожидался объект) — беру значения по умолчанию.")
+    except json.JSONDecodeError as e:
+        warn(f"Конфиг {P['config']} — некорректный JSON ({e}). Сохраню резервную копию.")
+        try:
+            shutil.copy2(P["config"], P["config"].with_suffix(".json.broken"))
+        except OSError:
+            pass
     except Exception as e:
         warn(f"Не удалось прочитать конфиг {P['config']}: {e}")
+    fixes = validate_config(cfg)
+    if fixes:
+        note("Конфиг исправлен: " + "; ".join(fixes[:6])
+             + (f" … ещё {len(fixes) - 6}" if len(fixes) > 6 else ""))
     return cfg
 
 
@@ -1584,6 +1604,814 @@ def save_config(P: Dict[str, Path], cfg: Dict[str, Any]) -> None:
     except Exception as e:
         warn(f"Не удалось сохранить конфиг: {e}")
 
+
+
+# --------------------------------------------------------------------------- #
+#                    ПАМЯТЬ ПРОЕКТА, СЕССИИ, ПРОФИЛИ
+# --------------------------------------------------------------------------- #
+
+MEMORY_FILE = "memory.md"
+NOTES_FILE = "project_notes.jsonl"
+SESSION_DIR = "sessions"
+
+
+def memory_paths(P: Dict[str, Path]) -> Dict[str, Path]:
+    return {
+        "memory": P["home"] / MEMORY_FILE,
+        "notes": P["home"] / NOTES_FILE,
+        "sessions": P["home"] / SESSION_DIR,
+    }
+
+
+def read_memory(P: Dict[str, Path]) -> str:
+    """MEMORY.md — то, что пользователь хочет, чтобы агент помнил всегда."""
+    try:
+        path = memory_paths(P)["memory"]
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace")[:20_000]
+    except OSError:
+        pass
+    return ""
+
+
+def write_memory(P: Dict[str, Path], text: str) -> None:
+    path = memory_paths(P)["memory"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".md.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def append_memory(P: Dict[str, Path], line: str) -> bool:
+    """Дописывает факт в MEMORY.md (с датой). Пустые строки игнорируются."""
+    line = " ".join(str(line).split()).strip()
+    if not line:
+        return False
+    try:
+        cur = read_memory(P)
+    except Exception:
+        cur = ""
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    if not cur.strip():
+        cur = "# Память проекта\n\n" + f"- ({stamp}) {line}\n"
+    else:
+        cur = cur.rstrip() + f"\n- ({stamp}) {line}\n"
+    write_memory(P, cur)
+    return True
+
+
+def parse_memory_bullets(text: str) -> List[str]:
+    out: List[str] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s.startswith(("- ", "* ")):
+            out.append(s[2:].strip())
+    return out
+
+
+@dataclass
+class ProjectNote:
+    ts: str
+    kind: str
+    text: str
+    path: str = ""
+
+
+class ProjectNotes:
+    """Журнал заметок о проекте: находки, решения, ошибки — компактно для модели."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def add(self, kind: str, text: str, path: str = "") -> None:
+        text = " ".join(str(text).split()).strip()
+        if not text:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {"ts": datetime.now().isoformat(timespec="seconds"),
+                     "kind": kind, "text": text[:2000], "path": path}
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self._trim()
+        except OSError as e:
+            warn(f"Заметки: {e}")
+
+    def _trim(self) -> None:
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+            if len(lines) > MAX_NOTES * 2:
+                keep = lines[-MAX_NOTES:]
+                self.path.write_text("\n".join(keep) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    def all(self) -> List[ProjectNote]:
+        out: List[ProjectNote] = []
+        try:
+            for ln in self.path.read_text(encoding="utf-8").splitlines():
+                try:
+                    e = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(e, dict):
+                    out.append(ProjectNote(str(e.get("ts") or ""), str(e.get("kind") or ""),
+                                           str(e.get("text") or ""), str(e.get("path") or "")))
+        except OSError:
+            return []
+        return out
+
+    def recent(self, n: int = 12, kind: str = "") -> List[ProjectNote]:
+        items = [x for x in self.all() if not kind or x.kind == kind]
+        return items[-n:]
+
+    def search(self, query: str, limit: int = 20) -> List[ProjectNote]:
+        q = (query or "").lower()
+        return [x for x in self.all() if q in x.text.lower() or q in x.path.lower()][-limit:]
+
+
+# ------------------------------------------------------------------ сессии ---
+def sessions_dir(P: Dict[str, Path]) -> Path:
+    d = memory_paths(P)["sessions"]
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def new_session_id() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + f"{random.randint(0, 99999):05d}"
+
+
+def save_session(P: Dict[str, Path], session_id: str, messages: List[Dict[str, Any]],
+                 meta: Optional[Dict[str, Any]] = None) -> Path:
+    """Сохраняет диалог в sessions/<id>.json (атомарно)."""
+    d = sessions_dir(P)
+    path = d / f"{session_id}.json"
+    payload = {
+        "id": session_id,
+        "saved": datetime.now().isoformat(timespec="seconds"),
+        "meta": meta or {},
+        "messages": messages,
+    }
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+    _prune_sessions(d)
+    return path
+
+
+def _prune_sessions(d: Path) -> None:
+    try:
+        files = sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime)
+        for old in files[:-MAX_SESSIONS]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def list_sessions(P: Dict[str, Path], limit: int = 30) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    try:
+        files = sorted(sessions_dir(P).glob("*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return out
+    for f in files[:limit]:
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        msgs = data.get("messages") or []
+        first_user = ""
+        for m in msgs:
+            if m.get("role") == "user":
+                first_user = str(m.get("content") or "")[:80]
+                break
+        out.append({"id": str(data.get("id") or f.stem), "saved": data.get("saved", ""),
+                    "count": len(msgs), "first": first_user, "file": f})
+    return out
+
+
+def load_session(P: Dict[str, Path], session_id: str) -> Optional[List[Dict[str, Any]]]:
+    path = sessions_dir(P) / f"{session_id}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        msgs = data.get("messages")
+        return msgs if isinstance(msgs, list) else None
+    except Exception:
+        return None
+
+
+# ----------------------------------------------------------------- проф��ли ---
+def profiles_path(P: Dict[str, Path]) -> Path:
+    return P["home"] / "profiles.json"
+
+
+def load_profiles(P: Dict[str, Path]) -> Dict[str, Dict[str, Any]]:
+    try:
+        data = json.loads(profiles_path(P).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("profiles"), dict):
+            return data["profiles"]
+    except Exception:
+        pass
+    return {}
+
+
+def save_profile(P: Dict[str, Path], name: str, cfg: Dict[str, Any]) -> None:
+    name = re.sub(r"[^\w.-]+", "_", (name or "").strip())[:40] or DEFAULT_PROFILE
+    profiles = load_profiles(P)
+    keep = {k: v for k, v in cfg.items()
+            if k in ("ctx", "threads", "gpu_layers", "temperature", "flash_attn",
+                     "no_mmap", "api_key", "extra_args")}
+    profiles[name] = {"saved": datetime.now().isoformat(timespec="seconds"), **keep}
+    path = profiles_path(P)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"profiles": profiles}, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
+
+
+def apply_profile(P: Dict[str, Path], name: str) -> Optional[Dict[str, Any]]:
+    prof = load_profiles(P).get(name)
+    if prof is None:
+        return None
+    return {k: v for k, v in prof.items() if k != "saved"}
+
+
+# --------------------------------------------------------------------- git ---
+def run_git(args: Sequence[str], cwd: Path, timeout: int = 120) -> Tuple[int, str]:
+    try:
+        res = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                             timeout=timeout, stdin=subprocess.DEVNULL,
+                             encoding="utf-8", errors="replace")
+        out = (res.stdout or "") + (res.stderr or "")
+        return res.returncode, out.strip()
+    except FileNotFoundError:
+        return 127, "git не найден в PATH."
+    except subprocess.TimeoutExpired:
+        return 124, f"git {args[0] if args else ''}: таймаут {timeout} с."
+    except Exception as e:  # noqa: BLE001
+        return 1, f"git: {e}"
+
+
+def git_available(cwd: Path) -> bool:
+    code, _ = run_git(["rev-parse", "--is-inside-work-tree"], cwd, timeout=15)
+    return code == 0
+
+
+def git_info(cwd: Path) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"ok": False, "branch": "", "dirty": 0, "ahead": 0,
+                            "behind": 0, "remote": "", "last": ""}
+    if not git_available(cwd):
+        return info
+    info["ok"] = True
+    code, branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd, timeout=15)
+    info["branch"] = branch.splitlines()[-1].strip() if code == 0 else ""
+    code, status = run_git(["status", "--porcelain"], cwd, timeout=30)
+    info["dirty"] = len([ln for ln in status.splitlines() if ln.strip()]) if code == 0 else 0
+    code, remote = run_git(["remote", "get-url", "origin"], cwd, timeout=15)
+    info["remote"] = remote.splitlines()[-1].strip() if code == 0 else ""
+    code, last = run_git(["log", "-1", "--pretty=%h %s"], cwd, timeout=15)
+    info["last"] = last.splitlines()[0].strip() if code == 0 and last.strip() else ""
+    if info["branch"] and info["remote"]:
+        code, counts = run_git(["rev-list", "--left-right", "--count",
+                                f"HEAD...@{{upstream}}"], cwd, timeout=20)
+        if code == 0:
+            parts = counts.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                info["ahead"], info["behind"] = int(parts[0]), int(parts[1])
+    return info
+
+
+def git_diff_summary(cwd: Path, staged: bool = False, limit: int = 400) -> str:
+    args = ["diff", "--stat"] + (["--cached"] if staged else [])
+    code, out = run_git(args, cwd, timeout=60)
+    if code != 0:
+        return out
+    return out[:limit] if out else "Изменений нет."
+
+
+def git_diff(cwd: Path, staged: bool = False, path: str = "", limit: int = 60_000) -> str:
+    args = ["diff"] + (["--cached"] if staged else [])
+    if path:
+        args += ["--", path]
+    code, out = run_git(args, cwd, timeout=90)
+    if code != 0:
+        return out
+    if len(out) > limit:
+        half = limit // 2
+        out = out[:half] + "\n… [diff обрезан] …\n" + out[-half:]
+    return out or "Изменений нет."
+
+
+# ------------------------------------------------------------------- diff ---
+def unified_diff_text(old: str, new: str, name: str = "file", context: int = 3) -> str:
+    a = (old or "").splitlines(keepends=True)
+    b = (new or "").splitlines(keepends=True)
+    out = list(difflib.unified_diff(a, b, fromfile=f"a/{name}", tofile=f"b/{name}",
+                                    n=max(0, int(context)), lineterm="\n"))
+    text = "".join(out)
+    return text if text else ""
+
+
+def diff_stats(old: str, new: str) -> Tuple[int, int]:
+    added = removed = 0
+    for ln in unified_diff_text(old, new).splitlines():
+        if ln.startswith("+") and not ln.startswith("+++"):
+            added += 1
+        elif ln.startswith("-") and not ln.startswith("---"):
+            removed += 1
+    return added, removed
+
+
+def diff_preview(old: str, new: str, max_lines: int = 120) -> str:
+    text = unified_diff_text(old, new)
+    if not text:
+        return "(изменений нет)"
+    lines = text.splitlines()
+    if len(lines) > max_lines:
+        head = lines[: max_lines // 2]
+        tail = lines[-(max_lines // 2):]
+        return "\n".join(head + ["… (diff сокращён) …"] + tail)
+    return text
+
+
+
+# --------------------------------------------------------------------------- #
+#              ДИАГНОСТИКА ПРОЕКТА, ПОИСК, БЕЗОПАСНОСТЬ, ПРАВИЛА
+# --------------------------------------------------------------------------- #
+
+PROJECT_MARKERS: List[Tuple[str, str]] = [
+    ("pyproject.toml", "Python (pyproject)"),
+    ("setup.py", "Python (setuptools)"),
+    ("requirements.txt", "Python (pip)"),
+    ("Pipfile", "Python (pipenv)"),
+    ("poetry.lock", "Python (poetry)"),
+    ("package.json", "Node.js"),
+    ("pnpm-lock.yaml", "Node.js (pnpm)"),
+    ("yarn.lock", "Node.js (yarn)"),
+    ("tsconfig.json", "TypeScript"),
+    ("Cargo.toml", "Rust"),
+    ("go.mod", "Go"),
+    ("pom.xml", "Java (Maven)"),
+    ("build.gradle", "Java/Kotlin (Gradle)"),
+    ("Gemfile", "Ruby"),
+    ("composer.json", "PHP"),
+    ("CMakeLists.txt", "C/C++ (CMake)"),
+    ("Makefile", "Make"),
+    ("Dockerfile", "Docker"),
+    ("docker-compose.yml", "Docker Compose"),
+    ("compose.yaml", "Docker Compose"),
+    (".git", "git-репозиторий"),
+]
+
+SECRET_PATTERNS: List[Tuple[str, str, str]] = [
+    # (имя, регулярка, совет)
+    ("Private key", r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+     "удалите ключ из файла и отзовите его"),
+    ("OpenAI/Anthropic key", r"\b(?:sk|sk-ant)-[A-Za-z0-9_-]{20,}",
+     "отзовите ключ в панели провайдера"),
+    ("AWS access key", r"\bAKIA[0-9A-Z]{16}\b", "отзовите ключ в IAM"),
+    ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{30,}\b", "отзовите токен в GitHub"),
+    ("Hugging Face token", r"\bhf_[A-Za-z0-9]{30,}\b", "отзовите токен в Hugging Face"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b", "ограничьте и отзовите ключ"),
+    ("Slack token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}", "отзовите токен в Slack"),
+    ("Stripe key", r"\b(?:sk|pk)_(?:live|test)_[0-9A-Za-z]{20,}", "отзовите ключ в Stripe"),
+    ("Generic secret", r"(?i)\b(?:api[_-]?key|secret|token|password)\b\s*[:=]\s*['\"][^'\"\s]{12,}['\"]",
+     "вынесите значение в переменные окружения"),
+    ("Telegram bot token", r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b", "перевыпустите токен у @BotFather"),
+]
+
+DANGEROUS_SHELL: List[Tuple[str, str]] = [
+    (r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(/|\*|~)(\s|$)",
+     "рекурсивное удаление корня/дома/всего"),
+    (r"\bmkfs(\.\w+)?\b", "форматирование файловой системы"),
+    (r"\bdd\b[^|;]*\bof=/dev/(sd|nvme|hd|disk)", "запись напрямую на диск"),
+    (r">\s*/dev/(sd|nvme|hd|disk)", "запись напрямую на диск"),
+    (r":\(\)\s*\{.*\};\s*:", "форк-бомба"),
+    (r"\bchmod\s+-R\s+777\s+/(\s|$)", "открытие прав на весь корень"),
+    (r"\bshutdown\b|\breboot\b|\bhalt\b|\bpoweroff\b", "выключение/перезагрузка машины"),
+    (r"\b(?:curl|wget)\b[^|;]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", "запуск скачанного скрипта без проверки"),
+    (r"\bgit\s+push\b[^;|&]*\s(?:--force|--force-with-lease|-f)\b(?!-)", "force-push перезаписывает историю"),
+    (r"\bgit\s+reset\s+--hard\b", "потеря незакоммиченных правок"),
+    (r"\bgit\s+clean\s+-[a-zA-Z]*[xdf]", "удаление неотслеживаемых файлов"),
+    (r"\bDROP\s+(TABLE|DATABASE)\b", "удаление данных в БД"),
+    (r"\bTRUNCATE\s+TABLE\b", "очистка таблицы"),
+    (r"\bdel\s+/[sfq].*[A-Za-z]:\\", "рекурсивное удаление на Windows"),
+]
+
+
+@dataclass
+class ProjectProfile:
+    kinds: List[str]
+    files: int
+    dirs: int
+    bytes: int
+    top_ext: List[Tuple[str, int]]
+    has_tests: bool
+    has_ci: bool
+    has_git: bool
+    readme: bool
+    license: str
+    entrypoints: List[str]
+    build_tools: List[str]
+    description: str
+
+    def as_text(self) -> str:
+        return self.description
+
+
+def _scan_project(root: Path, max_files: int = 20000) -> ProjectProfile:
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode",
+            ".mypy_cache", ".pytest_cache", "dist", "build", ".next", "target", ".gradle",
+            ".tox", ".ruff_cache", "coverage", ".cache", "vendor", "Pods"}
+    files = 0
+    dirs = 0
+    total = 0
+    ext: Dict[str, int] = {}
+    kinds: List[str] = []
+    top_names: List[str] = []
+    try:
+        for name, label in PROJECT_MARKERS:
+            if (root / name).exists():
+                kinds.append(label)
+                top_names.append(name)
+    except OSError:
+        pass
+    try:
+        for cur, dnames, fnames in os.walk(root):
+            dnames[:] = [d for d in dnames if d not in skip]
+            dirs += len(dnames)
+            for fn in fnames:
+                files += 1
+                try:
+                    total += (Path(cur) / fn).stat().st_size
+                except OSError:
+                    pass
+                e = Path(fn).suffix.lower() or "(без расширения)"
+                ext[e] = ext.get(e, 0) + 1
+                if files >= max_files:
+                    break
+            if files >= max_files:
+                break
+    except OSError:
+        pass
+    top_ext = sorted(ext.items(), key=lambda kv: -kv[1])[:8]
+    has_tests = (root / "tests").is_dir() or (root / "test").is_dir() or \
+                any(root.glob("test_*.py")) or any(root.glob("*.test.*"))
+    has_ci = (root / ".github" / "workflows").is_dir() or (root / ".gitlab-ci.yml").is_file() or \
+             (root / ".circleci").is_dir() or (root / "azure-pipelines.yml").is_file()
+    has_git = (root / ".git").exists()
+    readme = any((root / n).is_file() for n in ("README.md", "README.rst", "README.txt", "readme.md"))
+    license_name = ""
+    for n in ("LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING"):
+        if (root / n).is_file():
+            try:
+                head = (root / n).read_text(encoding="utf-8", errors="replace")[:400].lower()
+                if "mit" in head:
+                    license_name = "MIT"
+                elif "apache" in head:
+                    license_name = "Apache-2.0"
+                elif "gpl" in head:
+                    license_name = "GPL"
+                else:
+                    license_name = n
+            except OSError:
+                license_name = n
+            break
+    entry: List[str] = []
+    for cand in ("main.py", "app.py", "local_agent.py", "manage.py", "index.js", "src/main.rs",
+                 "cmd/main.go", "src/index.ts", "server.py", "cli.py"):
+        if (root / cand).is_file():
+            entry.append(cand)
+    build_tools: List[str] = []
+    if (root / "packaging").is_dir():
+        build_tools.append("packaging/")
+    for cand in ("pyproject.toml", "setup.py", "Makefile", "Dockerfile", "CMakeLists.txt",
+                 "package.json", "build.sh", "build.ps1", "stai.spec"):
+        if (root / cand).is_file():
+            build_tools.append(cand)
+    if (root / "packaging" / "stai.spec").is_file():
+        build_tools.append("PyInstaller spec")
+    if has_ci:
+        build_tools.append("CI")
+    lines = [f"Тип проекта: {', '.join(dict.fromkeys(kinds)) or 'не определён (обычная папка)'}",
+             f"Файлов: {files}, папок: {dirs}, объём: {fmt_bytes(total)}"]
+    if top_ext:
+        lines.append("Частые расширения: " + ", ".join(f"{e} ({n})" for e, n in top_ext))
+    if entry:
+        lines.append("Точки входа: " + ", ".join(entry))
+    lines.append("Git: " + ("да" if has_git else "нет")
+                 + (", тесты: " + ("есть" if has_tests else "нет"))
+                 + (", CI: " + ("есть" if has_ci else "нет")))
+    if readme:
+        lines.append("README: есть")
+    if license_name:
+        lines.append(f"Лицензия: {license_name}")
+    if build_tools:
+        lines.append("Сборка: " + ", ".join(dict.fromkeys(build_tools)))
+    return ProjectProfile(list(dict.fromkeys(kinds)), files, dirs, total, top_ext,
+                          has_tests, has_ci, has_git, readme, license_name, entry,
+                          list(dict.fromkeys(build_tools)), "\n".join(lines))
+
+
+def project_profile(root: Path) -> ProjectProfile:
+    return _scan_project(Path(root))
+
+
+# --------------------------------------------------------------- поиск кода ---
+@dataclass
+class SearchHit:
+    path: str
+    line: int
+    text: str
+    score: float = 0.0
+    ctx: List[str] = field(default_factory=list)
+
+
+def _tokenize_query(q: str) -> List[str]:
+    return [t for t in re.split(r"[^\w]+", (q or "").lower()) if len(t) >= 2]
+
+
+def search_code(root: Path, query: str, include: str = "", limit: int = 40,
+                context: int = 2) -> List[SearchHit]:
+    """Умный поиск: точное совпадение + вхождения слов + близость слов в строке."""
+    root = Path(root)
+    q = (query or "").strip()
+    if not q:
+        return []
+    tokens = _tokenize_query(q)
+    rx: Optional[re.Pattern] = None
+    try:
+        rx = re.compile(q, re.I)
+    except re.error:
+        rx = None
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", "dist", "build",
+            ".next", "target", ".mypy_cache", ".pytest_cache", ".tox"}
+    hits: List[SearchHit] = []
+    scanned = 0
+    for cur, dnames, fnames in os.walk(root):
+        dnames[:] = [d for d in dnames if d not in skip]
+        for fn in fnames:
+            f = Path(cur) / fn
+            if include and not fnmatch.fnmatch(fn, include):
+                continue
+            scanned += 1
+            if scanned > 6000:
+                return sorted(hits, key=lambda h: -h.score)[:limit]
+            try:
+                if f.stat().st_size > 2_000_000:
+                    continue
+                with open(f, "r", encoding="utf-8", errors="strict") as fh:
+                    lines = fh.read().splitlines()
+            except (UnicodeDecodeError, OSError):
+                continue
+            for i, ln in enumerate(lines):
+                low = ln.lower()
+                score = 0.0
+                if rx and rx.search(ln):
+                    score += 100.0
+                if q.lower() in low:
+                    score += 50.0
+                if tokens:
+                    matched = sum(1 for t in tokens if t in low)
+                    if matched:
+                        score += 10.0 * matched / len(tokens)
+                        if matched == len(tokens):
+                            score += 15.0
+                if score <= 0:
+                    continue
+                if re.search(r"\b(def|class|function|fn|func|impl|struct|interface)\b", ln):
+                    score += 5.0
+                hits.append(SearchHit(str(f), i + 1, ln.strip()[:400], score,
+                                      [x.strip()[:200] for x in lines[max(0, i - context):i + context + 1]]))
+                if len(hits) > 3000:
+                    return sorted(hits, key=lambda h: -h.score)[:limit]
+    hits.sort(key=lambda h: (-h.score, h.path, h.line))
+    return hits[:limit]
+
+
+def format_hits(hits: List[SearchHit], root: Path, limit: int = 40) -> str:
+    if not hits:
+        return "Ничего не найдено."
+    out: List[str] = []
+    for h in hits[:limit]:
+        try:
+            rel = str(Path(h.path).relative_to(root)).replace("\\", "/")
+        except ValueError:
+            rel = h.path
+        out.append(f"{rel}:{h.line}: {h.text}")
+    if len(hits) > limit:
+        out.append(f"… ещё {len(hits) - limit} совпадений")
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------ безопасность ---
+@dataclass
+class SecretFinding:
+    pattern: str
+    path: str
+    line: int
+    excerpt: str
+    advice: str
+
+
+def scan_secrets(root: Path, include: str = "", limit: int = 200) -> List[SecretFinding]:
+    root = Path(root)
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
+    compiled = [(name, re.compile(rx), advice) for name, rx, advice in SECRET_PATTERNS]
+    out: List[SecretFinding] = []
+    scanned = 0
+    for cur, dnames, fnames in os.walk(root):
+        dnames[:] = [d for d in dnames if d not in skip]
+        for fn in fnames:
+            f = Path(cur) / fn
+            if include and not fnmatch.fnmatch(fn, include):
+                continue
+            if fn.endswith((".lock", ".min.js", ".map", ".pyc")):
+                continue
+            scanned += 1
+            if scanned > 8000 or len(out) >= limit:
+                return out
+            try:
+                if f.stat().st_size > 1_500_000:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for i, ln in enumerate(text.splitlines(), 1):
+                if len(ln) > 2000:
+                    continue
+                for name, rx, advice in compiled:
+                    m = rx.search(ln)
+                    if not m:
+                        continue
+                    snippet = ln.strip()
+                    # не палим сам секрет целиком
+                    if len(snippet) > 120:
+                        secret_start = m.start()
+                        snippet = snippet[:secret_start] + "***" + snippet[secret_start + min(24, len(snippet) - secret_start):][:20]
+                        snippet = snippet[:160]
+                    out.append(SecretFinding(name, str(f), i, snippet, advice))
+                    break
+    return out
+
+
+def check_dangerous(command: str) -> List[str]:
+    found: List[str] = []
+    cmd = command or ""
+    for rx, why in DANGEROUS_SHELL:
+        try:
+            if re.search(rx, cmd, re.I):
+                found.append(why)
+        except re.error:
+            continue
+    return found
+
+
+def validate_config(cfg: Dict[str, Any]) -> List[str]:
+    """Приводит типы конфига к ожидаемым; возвращает список исправлений."""
+    fixes: List[str] = []
+
+    def as_int(key: str, lo: Optional[int] = None, hi: Optional[int] = None,
+               default: int = 0) -> None:
+        val = cfg.get(key)
+        if isinstance(val, bool):
+            val = int(val)
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            fixes.append(f"{key}={val!r} → {default}")
+            n = default
+        if lo is not None and n < lo:
+            fixes.append(f"{key}={n} → {max(lo, default)}")
+            n = max(lo, default)
+        if hi is not None and n > hi:
+            fixes.append(f"{key}={n} → {hi}")
+            n = hi
+        cfg[key] = n
+
+    def as_bool(key: str, default: bool) -> None:
+        val = cfg.get(key)
+        if isinstance(val, bool):
+            return
+        if isinstance(val, (int, float)):
+            cfg[key] = bool(val)
+            return
+        s = str(val).strip().lower()
+        if s in ("1", "true", "yes", "on", "да"):
+            cfg[key] = True
+        elif s in ("0", "false", "no", "off", "нет", ""):
+            cfg[key] = False
+        else:
+            cfg[key] = default
+            fixes.append(f"{key}={val!r} → {default}")
+
+    if "ctx" in cfg:
+        as_int("ctx", 0, 1_048_576, 0)
+    if "threads" in cfg:
+        as_int("threads", 0, 1024, 0)
+    if "gpu_layers" in cfg:
+        as_int("gpu_layers", -1, 1024, -1)
+    if "port" in cfg:
+        as_int("port", 0, 65535, 0)
+    if "temperature" in cfg:
+        try:
+            t = float(cfg["temperature"])
+        except (TypeError, ValueError):
+            fixes.append(f"temperature={cfg['temperature']!r} → 0.2")
+            t = 0.2
+        if not (0.0 <= t <= 2.0):
+            fixes.append(f"temperature={t} → 0.2")
+            t = 0.2
+        cfg["temperature"] = t
+    if "approve" in cfg:
+        as_bool("approve", True)
+    if "no_mmap" in cfg:
+        as_bool("no_mmap", False)
+    fa = str(cfg.get("flash_attn") or "auto").lower()
+    if fa not in ("auto", "on", "off"):
+        fixes.append(f"flash_attn={fa!r} → auto")
+        fa = "auto"
+    cfg["flash_attn"] = fa
+    extra = cfg.get("extra_args")
+    if not isinstance(extra, list):
+        if extra:
+            fixes.append("extra_args → []")
+        cfg["extra_args"] = []
+    return fixes
+
+
+# ------------------------------------------------------------- правила AI ---
+def rules_paths(P: Dict[str, Path], workdir: Path) -> List[Path]:
+    """Правила из папки программы и из проекта."""
+    return [P["home"] / "AGENTS.md", Path(workdir) / "AGENTS.md",
+            Path(workdir) / ".stai" / "RULES.md"]
+
+
+def load_rules(P: Dict[str, Path], workdir: Path) -> str:
+    parts: List[str] = []
+    for path in rules_paths(P, workdir):
+        try:
+            if path.is_file():
+                txt = path.read_text(encoding="utf-8", errors="replace").strip()
+                if txt:
+                    parts.append(f"# Правила из {path.name}\n{txt[:8000]}")
+        except OSError:
+            continue
+    return "\n\n".join(parts)
+
+
+def init_rules_template(P: Dict[str, Path], workdir: Path) -> Path:
+    path = Path(workdir) / "AGENTS.md"
+    if path.is_file():
+        return path
+    path.write_text(
+        "# Правила для stai\n\n"
+        "Пишите здесь, что агент должен делать всегда — файл подмешивается в системный промпт.\n\n"
+        "- Отвечай кратко, код — без лишних комментариев.\n"
+        "- Перед правкой прочитай файл целиком.\n"
+        "- Тесты запускай через `python -m pytest -q`.\n"
+        "- Не трогай папку `vendor/`.\n",
+        encoding="utf-8")
+    return path
+
+
+# -------------------------------------------------------------------- токены ---
+def estimate_tokens(text: str) -> int:
+    """Грубая оценка токенов без токенизатора: кириллица дороже латиницы."""
+    if not text:
+        return 0
+    cyr = sum(1 for ch in text if "а" <= ch.lower() <= "я" or ch.lower() == "ё")
+    other = len(text) - cyr
+    return int(cyr / 2.2 + other / 3.6) + 1
+
+
+def messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    return sum(estimate_tokens(str(m.get("content") or "")) + 6 for m in messages)
+
+
+def fit_messages(messages: List[Dict[str, Any]], budget_tokens: int) -> Tuple[List[Dict[str, Any]], int]:
+    """Обрезает историю до бюджета токенов, не разрывая пары assistant→tool.
+
+    Возвращает (новый список, сколько сообщений выкинуто).
+    """
+    if budget_tokens <= 0:
+        return messages, 0
+    total = messages_tokens(messages)
+    if total <= budget_tokens:
+        return messages, 0
+    msgs = list(messages)
+    dropped = 0
+    while msgs and messages_tokens(msgs) > budget_tokens:
+        # отрезаем самое старое сообщение, но не начинаем историю с «tool»
+        # (он относится к предыдущему assistant) — снимаем не больше одного за шаг
+        msgs.pop(0)
+        dropped += 1
+        while msgs and msgs[0].get("role") in ("tool",):
+            msgs.pop(0)
+            dropped += 1
+    return msgs, dropped
 
 def fmt_bytes(n: float) -> str:
     for unit in ("Б", "КБ", "МБ", "ГБ", "ТБ"):
@@ -2764,8 +3592,23 @@ class UndoJournal:
         for e in reversed(group_set):
             p = Path(e["path"])
             stash = e.get("stash")
+            action = str(e.get("action") or "")
             try:
-                if e.get("existed") and stash and Path(stash).exists():
+                if action == "delete":
+                    # файл/папка была удалена — возвращаем из стэша
+                    if stash and (Path(stash).exists() or Path(stash).is_dir()):
+                        if p.exists():
+                            if p.is_dir() and not p.is_symlink():
+                                shutil.rmtree(p)
+                            else:
+                                p.unlink()
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        if Path(stash).is_dir():
+                            shutil.copytree(stash, p)
+                        else:
+                            shutil.copy2(stash, p)
+                        restored += 1
+                elif e.get("existed") and stash and Path(stash).exists():
                     p.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(stash, p)
                     restored += 1
@@ -2792,7 +3635,9 @@ class UndoJournal:
 class AgentTools:
     def __init__(self, workdir: Path, journal: UndoJournal, approve: bool = True,
                  on_approve: Optional[Callable[[str, str], bool]] = None,
-                 on_event: Optional[Callable[[str], None]] = None) -> None:
+                 on_event: Optional[Callable[[str], None]] = None,
+                 home: Optional[Path] = None, sandbox: bool = False,
+                 max_result: int = MAX_TOOL_RESULT) -> None:
         self.workdir = workdir.resolve()
         self.journal = journal
         self.approve = approve
@@ -2801,6 +3646,12 @@ class AgentTools:
         self.todos: List[Dict[str, str]] = []
         self.group = ""
         self.readonly = False
+        self.sandbox = sandbox
+        self.max_result = int(max_result)
+        self.home = Path(home) if home else None
+        self.notes = ProjectNotes(memory_paths({"home": Path(home)} if home else
+                                              {"home": self.workdir / ".stai"})["notes"]) if True else None
+        self.deleted: List[Path] = []
         self.tools: Dict[str, Tool] = {}
         self._register()
 
@@ -2817,11 +3668,15 @@ class AgentTools:
         if not p or not str(p).strip():
             raise ValueError("Не указан путь.")
         raw = str(p).strip().strip('"').strip("'")
-        # если модель прислала абсолютный путь внутри другой копии проекта — оставляем
         cand = Path(os.path.expanduser(raw))
         if not cand.is_absolute():
             cand = self.workdir / cand
-        return cand.resolve()
+        resolved = cand.resolve()
+        if self.sandbox and not _is_inside(resolved, self.workdir):
+            raise PermissionError(
+                f"Путь вне рабочей папки: {resolved}. Режим песочницы (--sandbox) "
+                f"разрешает только {self.workdir}.")
+        return resolved
 
     def _rel(self, p: Path) -> str:
         try:
@@ -2897,10 +3752,561 @@ class AgentTools:
                  {"type": "object", "properties": {
                      "todos": {"type": "array", "items": {"type": "object"}},
                  }, "required": ["todos"]}, self.t_todo))
+        add(Tool("file_info", "Информация о файле/папке: размер, строки, кодировка, хеш SHA-256, "
+                              "время изменения.",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                     "hash": {"type": "boolean", "description": "считать SHA-256"},
+                 }, "required": ["path"]}, self.t_info))
+        add(Tool("tree", "Дерево папок с фильтрами глубины и скрытых папок — быстрый обзор проекта.",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                     "depth": {"type": "integer", "description": "глубина (1-6)"},
+                     "show_hidden": {"type": "boolean"},
+                 }}, self.t_tree))
+        add(Tool("copy_path", "Скопировать файл или папку (с записью в журнал отката).",
+                 {"type": "object", "properties": {
+                     "source": {"type": "string"},
+                     "destination": {"type": "string"},
+                     "overwrite": {"type": "boolean"},
+                 }, "required": ["source", "destination"]}, self.t_copy, write=True))
+        add(Tool("move_path", "Переместить/переименовать файл или папку.",
+                 {"type": "object", "properties": {
+                     "source": {"type": "string"},
+                     "destination": {"type": "string"},
+                     "overwrite": {"type": "boolean"},
+                 }, "required": ["source", "destination"]}, self.t_move, write=True))
+        add(Tool("delete_path", "Удалить файл или папку (сначала делает копию для /undo).",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                     "recursive": {"type": "boolean"},
+                 }, "required": ["path"]}, self.t_delete, write=True))
+        add(Tool("mkdir", "Создать папку (вместе с родителями).",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                 }, "required": ["path"]}, self.t_mkdir, write=True))
+        add(Tool("apply_edits", "Несколько точных замен в разных файлах за один вызов.",
+                 {"type": "object", "properties": {
+                     "edits": {"type": "array", "items": {"type": "object"},
+                               "description": "[{path, old_string, new_string, replace_all}]"},
+                 }, "required": ["edits"]}, self.t_multi_edit, write=True))
+        add(Tool("git", "Git-операции: status, diff, log, branch, add, commit, stash, show, "
+                        "blame, checkout, restore, pull, push (с подтверждением).",
+                 {"type": "object", "properties": {
+                     "action": {"type": "string",
+                                "description": "status|diff|log|branch|add|commit|stash|show|"
+                                               "blame|checkout|restore|pull|push|init|remote"},
+                     "args": {"type": "string", "description": "доп. аргументы"},
+                     "message": {"type": "string", "description": "для commit"},
+                 }, "required": ["action"]}, self.t_git, write=True))
+        add(Tool("search_code", "Умный поиск по коду: ранжирует совпадения, ищет по словам и "
+                                "регулярке, возвращает контекст.",
+                 {"type": "object", "properties": {
+                     "query": {"type": "string"},
+                     "include": {"type": "string", "description": "маска, напр. *.py"},
+                     "limit": {"type": "integer"},
+                 }, "required": ["query"]}, self.t_search))
+        add(Tool("project_scan", "Проанализировать проект: тип, размер, языки, тесты, CI, "
+                                 "точки входа, как собирать.",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                 }}, self.t_scan))
+        add(Tool("remember", "Дописать факт в память проекта (MEMORY.md); агент видит её "
+                             "в каждом следующем запросе.",
+                 {"type": "object", "properties": {
+                     "text": {"type": "string"},
+                 }, "required": ["text"]}, self.t_remember))
+        add(Tool("lint", "Проверить синтаксис Python/JSON/TOML-файлов или всех файлов проекта.",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string", "description": "файл или папка"},
+                 }}, self.t_lint))
+        add(Tool("run_tests", "Запустить тесты проекта (pytest/npm/cargo/go/make — автоопределение).",
+                 {"type": "object", "properties": {
+                     "runner": {"type": "string", "description": "pytest|npm|cargo|go|make"},
+                     "timeout": {"type": "integer"},
+                 }}, self.t_run_tests, write=True))
+        add(Tool("deps", "Список зависимостей проекта и проверка, что они установлены; "
+                         "action=install поставит недостающие.",
+                 {"type": "object", "properties": {
+                     "action": {"type": "string", "description": "check|install"},
+                 }}, self.t_deps))
+        add(Tool("stats", "Статистика проекта: файлы, строки, комментарии, крупнейшие файлы.",
+                 {"type": "object", "properties": {}}, self.t_stats))
+        add(Tool("scaffold", "Развернуть шаблон проекта: " + ", ".join(TEMPLATES) + ".",
+                 {"type": "object", "properties": {
+                     "template": {"type": "string"},
+                     "name": {"type": "string"},
+                     "path": {"type": "string"},
+                 }, "required": ["template"]}, self.t_scaffold, write=True))
+        add(Tool("secrets_scan", "Найти потенциальные секреты (ключи, токены, пароли) в проекте.",
+                 {"type": "object", "properties": {
+                     "path": {"type": "string"},
+                     "include": {"type": "string"},
+                 }}, self.t_secrets))
+
+    def _write_text_preserve(self, p: Path, content: str) -> str:
+        """Пишет файл, сохраняя исходный стиль переводов строк; возвращает итоговые данные."""
+        existed = p.exists()
+        old_nl = IS_WINDOWS
+        if existed and p.stat().st_size < 5_000_000:
+            try:
+                old_nl = b"\r\n" in p.read_bytes()[:200_000]
+            except OSError:
+                old_nl = IS_WINDOWS
+        data = content.replace("\r\n", "\n")
+        if old_nl and not content.startswith("\ufeff"):
+            data = data.replace("\n", "\r\n")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(data)
+        return data
+
+    def _clip_result(self, text: str) -> str:
+        lim = self.max_result or MAX_TOOL_RESULT
+        if len(text) <= lim:
+            return text
+        half = max(1000, lim // 2)
+        return text[:half] + f"\n… [обрезано: показано {half} из {len(text)} символов] …\n" + text[-half:]
 
     # ----- реализация ------------------------------------------------------ #
+    # ----- расширенные инструменты ----------------------------------------- #
+    def t_run_tests(self, runner: str = "", timeout: int = 300, **_: Any) -> Tuple[bool, str]:
+        try:
+            to = max(10, min(int(timeout or 300), 1800))
+        except (TypeError, ValueError):
+            to = 300
+        res = run_tests(self.workdir, runner, to)
+        if not res.runner:
+            return False, res.output
+        head = f"{res.runner}: exit {res.code} за {res.duration:.1f} с"
+        body = res.output or "(нет вывода)"
+        return res.ok, f"{head}\n{self._clip_result(body)}"
+
+    def t_deps(self, action: str = "", **_: Any) -> Tuple[bool, str]:
+        deps = dependencies_report(self.workdir)
+        if not deps:
+            return True, ("Зависимости не объявлены (requirements.txt / pyproject.toml) — "
+                          "проверять нечего.")
+        missing = [d for d in deps if not d.ok]
+        act = (action or "").strip().lower()
+        if act == "install" and missing:
+            if not self._gate("установить зависимости", ", ".join(d.name for d in missing), True):
+                return False, "Пользователь отклонил установку."
+            code, out = pip_install(Path(sys.executable), [d.name for d in missing])
+            return code, self._clip_result(out or "Готово.")
+        lines = [f"Всего зависимостей: {len(deps)}, не установлено: {len(missing)}"]
+        for d in deps:
+            mark = "✔" if d.ok else "✖"
+            lines.append(f"  {mark} {d.name}{d.spec}  →  {d.installed or 'не установлен'}")
+        return not missing, "\n".join(lines)
+
+    def t_stats(self, **_: Any) -> Tuple[bool, str]:
+        return True, stats_as_text(project_stats(self.workdir), self.workdir)
+
+    def t_scaffold(self, template: str = "", name: str = "", path: str = "",
+                   **_: Any) -> Tuple[bool, str]:
+        if not template:
+            return False, "Укажи template: " + ", ".join(TEMPLATES)
+        dest = self._resolve(path or ".")
+        try:
+            if not self._gate(f"развернуть шаблон {template}", str(dest), True):
+                return False, "Пользователь отклонил создание шаблона."
+            n = scaffold_template(template, name or dest.name, dest)
+        except (ValueError, OSError) as e:
+            return False, str(e)
+        return True, f"Создано файлов: {n} в {self._rel(dest)} (шаблон {template})."
+
+    def t_info(self, path: str = "", hash: bool = False, **_: Any) -> Tuple[bool, str]:
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not p.exists():
+            return False, f"Не найдено: {self._rel(p)}"
+        try:
+            st = p.stat()
+        except OSError as e:
+            return False, f"Нет доступа: {e}"
+        lines = [f"Путь: {self._rel(p)}", f"Тип: {'папка' if p.is_dir() else 'файл'}",
+                 f"Размер: {fmt_bytes(st.st_size)} ({st.st_size} Б)",
+                 f"Изменён: {human_time(st.st_mtime)}"]
+        if p.is_file():
+            try:
+                raw = p.read_bytes()[:200_000]
+                is_bin = b"\x00" in raw[:8000]
+                if not is_bin:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                    lines.append(f"Строк: {txt.count(chr(10)) + 1}, символов: {len(txt)}")
+                    lines.append(f"Переводы строк: {'CRLF' if chr(13) in txt[:200000] else 'LF'}")
+                else:
+                    lines.append("Бинарный файл")
+            except OSError:
+                pass
+            if hash:
+                try:
+                    h = hashlib.sha256()
+                    with open(p, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                    lines.append("SHA-256: " + h.hexdigest())
+                except OSError as e:
+                    lines.append(f"SHA-256: ошибка {e}")
+        else:
+            try:
+                children = list(p.iterdir())
+                lines.append(f"Содержимое: {len(children)} элементов")
+            except OSError as e:
+                lines.append(f"Содержимое: ошибка {e}")
+        return True, "\n".join(lines)
+
+    def t_tree(self, path: str = "", depth: int = 3, show_hidden: bool = False,
+               **_: Any) -> Tuple[bool, str]:
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not base.is_dir():
+            return False, f"Не папка: {self._rel(base)}"
+        try:
+            depth = max(1, min(int(depth or 3), 6))
+        except (TypeError, ValueError):
+            depth = 3
+        skip = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".mypy_cache",
+                ".pytest_cache", "dist", "build", ".next", "target", ".gradle"}
+        out: List[str] = [f"{self._rel(base)}/"]
+        count = 0
+
+        def walk(d: Path, prefix: str, level: int) -> None:
+            nonlocal count
+            if level > depth or count > 900:
+                return
+            try:
+                items = sorted(d.iterdir(), key=lambda x: (x.is_file(), x.name.lower()))
+            except OSError:
+                return
+            items = [x for x in items if show_hidden or not x.name.startswith(".")]
+            for i, it in enumerate(items):
+                if count > 900:
+                    out.append(prefix + "… (обрезано)")
+                    return
+                last = i == len(items) - 1
+                branch = "└── " if last else "├── "
+                if it.is_dir():
+                    if it.name in skip:
+                        out.append(prefix + branch + it.name + "/  (скрыто)")
+                        continue
+                    out.append(prefix + branch + it.name + "/")
+                    count += 1
+                    walk(it, prefix + ("    " if last else "│   "), level + 1)
+                else:
+                    try:
+                        sz = fmt_bytes(it.stat().st_size)
+                    except OSError:
+                        sz = "?"
+                    out.append(prefix + branch + it.name + f"  ({sz})")
+                    count += 1
+
+        walk(base, "", 1)
+        return True, self._clip_result("\n".join(out))
+
+    def t_copy(self, source: str = "", destination: str = "", overwrite: bool = False,
+               **_: Any) -> Tuple[bool, str]:
+        try:
+            src = self._resolve(source)
+            dst = self._resolve(destination)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not src.exists():
+            return False, f"Источник не найден: {self._rel(src)}"
+        if src.resolve() == dst.resolve():
+            return False, "Источник и назначение совпадают."
+        if dst.exists() and not overwrite:
+            return False, f"{self._rel(dst)} уже существует (overwrite=true, чтобы заменить)."
+        if not self._gate(f"скопировать {self._rel(src)} → {self._rel(dst)}",
+                          f"{src}\n→ {dst}", True):
+            return False, "Пользователь отклонил копирование."
+        try:
+            if dst.exists():
+                if dst.is_dir() and not dst.is_symlink():
+                    self.journal.record("copy_path", dst / "_", "edit")
+                else:
+                    self.journal.record("copy_path", dst, "edit")
+            else:
+                self.journal.record("copy_path", dst, "create")
+            if src.is_dir():
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(src, dst)
+                n = sum(1 for _ in dst.rglob("*") if _.is_file())
+                return True, f"Скопирована папка {self._rel(src)} → {self._rel(dst)} ({n} файлов)."
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        except OSError as e:
+            return False, f"Не удалось скопировать: {e}"
+        return True, f"Скопировано: {self._rel(src)} → {self._rel(dst)} ({fmt_bytes(dst.stat().st_size)})."
+
+    def t_move(self, source: str = "", destination: str = "", overwrite: bool = False,
+               **_: Any) -> Tuple[bool, str]:
+        try:
+            src = self._resolve(source)
+            dst = self._resolve(destination)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not src.exists():
+            return False, f"Источник не найден: {self._rel(src)}"
+        if src.resolve() == dst.resolve():
+            return False, "Источник и назначение совпадают."
+        if dst.exists() and not overwrite:
+            return False, f"{self._rel(dst)} уже существует (overwrite=true, чтобы заменить)."
+        if not self._gate(f"переместить {self._rel(src)} → {self._rel(dst)}",
+                          f"{src}\n→ {dst}", True):
+            return False, "Пользователь отклонил перемещение."
+        try:
+            self.journal.record("move_path", src, "edit")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            shutil.move(str(src), str(dst))
+        except OSError as e:
+            return False, f"Не удалось переместить: {e}"
+        return True, f"Перемещено: {self._rel(src)} → {self._rel(dst)}."
+
+    def t_delete(self, path: str = "", recursive: bool = False, **_: Any) -> Tuple[bool, str]:
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not p.exists() and not p.is_symlink():
+            return False, f"Не найдено: {self._rel(p)}"
+        if p.is_dir() and not recursive:
+            return False, (f"{self._rel(p)} — папка. Укажи recursive=true, если действительно "
+                           "хочешь удалить её со всем содержимым.")
+        if p.parent == p:
+            return False, "Отказ: корень файловой системы не удаляется."
+        body = f"{p}\n" + ("(рекурсивно)" if p.is_dir() else "")
+        if not self._gate(f"УДАЛИТЬ {self._rel(p)}", body, True):
+            return False, "Пользователь отклонил удаление."
+        try:
+            if p.is_dir() and not p.is_symlink():
+                # сначала полная копия в стэш, запись журнала — со ссылкой на копию
+                root = self.journal.stash / f"deleted_{int(time.time() * 1000)}_{p.name}"
+                shutil.copytree(p, root)
+                entry_path = p
+                self.journal.record("delete_path", entry_path, "delete")
+                with self.journal._lock:
+                    for ent in self.journal._pending:
+                        if ent.get("path") == str(entry_path) and ent.get("action") == "delete":
+                            ent["stash"] = str(root)
+                            ent["existed"] = True
+                n = sum(1 for _ in p.rglob("*") if _.is_file())
+                shutil.rmtree(p)
+                return True, f"Удалена папка {self._rel(p)} ({n} файлов). Для отката: /undo."
+            self.journal.record("delete_path", p, "delete")
+            p.unlink()
+        except OSError as e:
+            return False, f"Не удалось удалить: {e}"
+        return True, f"Удалён {self._rel(p)}. Для отката: /undo."
+
+    def t_mkdir(self, path: str = "", **_: Any) -> Tuple[bool, str]:
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if p.is_dir():
+            return True, f"Папка уже есть: {self._rel(p)}"
+        if not self._gate(f"создать папку {self._rel(p)}", str(p), True):
+            return False, "Пользователь отклонил создание папки."
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return False, f"Не удалось создать папку: {e}"
+        return True, f"Создана папка {self._rel(p)}."
+
+    def t_multi_edit(self, edits: Any = None, **_: Any) -> Tuple[bool, str]:
+        if not isinstance(edits, list) or not edits:
+            return False, "edits должен быть непустым массивом {path, old_string, new_string}."
+        ok_count = 0
+        results: List[str] = []
+        for i, e in enumerate(edits, 1):
+            if not isinstance(e, dict):
+                results.append(f"{i}. пропущено: не объект")
+                continue
+            path = str(e.get("path") or "")
+            old = str(e.get("old_string") or "")
+            new = str(e.get("new_string") or "")
+            all_ = bool(e.get("replace_all"))
+            ok_, msg = self.t_edit(path=path, old_string=old, new_string=new, replace_all=all_)
+            results.append(f"{i}. {'OK' if ok_ else 'ОШИБКА'}: {msg}")
+            ok_count += 1 if ok_ else 0
+        return ok_count > 0 and ok_count == len(edits), "\n".join(results)
+
+    def t_git(self, action: str = "", args: str = "", message: str = "",
+              **_: Any) -> Tuple[bool, str]:
+        act = (action or "").strip().lower()
+        wd = self.workdir
+        if not act:
+            return False, "Укажи action (status/diff/log/…)."
+        if act == "init":
+            code, out = run_git(["init"], wd)
+            return code == 0, out or "git init выполнен."
+        if not git_available(wd):
+            return False, ("В рабочей папке нет git-репозитория. Можно выполнить "
+                           "git(action=\"init\"), но только если это действительно нужно.")
+        arg_list = args.split() if args else []
+        allow_no_confirm = {"status", "diff", "log", "show", "branch"}
+        if act not in allow_no_confirm:
+            body = f"git {act} {' '.join(arg_list)}"
+            if message:
+                body += f"\nmessage: {message}"
+            if not self._gate(f"git {act}", body, True):
+                return False, "Пользователь отклонил git-операцию."
+        if act == "status":
+            code, out = run_git(["status", "--short", "--branch"], wd)
+            return code == 0, out or "Рабочее дерево чисто."
+        if act == "diff":
+            return True, git_diff(wd, staged="--cached" in arg_list or "staged" in arg_list)
+        if act == "log":
+            n = "10"
+            for a in arg_list:
+                if a.isdigit():
+                    n = a
+            code, out = run_git(["log", f"-{n}", "--pretty=%h %ad %an  %s",
+                                 "--date=short"], wd)
+            return code == 0, out or "Коммитов нет."
+        if act == "branch":
+            code, out = run_git(["branch", "-vv"], wd)
+            return code == 0, out
+        if act == "show":
+            code, out = run_git(["show", "--stat"] + (arg_list or ["HEAD"]), wd)
+            return code == 0, self._clip_result(out)
+        if act == "blame":
+            if not arg_list:
+                return False, "Для blame нужен путь к файлу в args."
+            code, out = run_git(["blame", "-L", "1,80", arg_list[0]], wd)
+            return code == 0, self._clip_result(out)
+        if act == "add":
+            code, out = run_git(["add"] + (arg_list or ["-A"]), wd)
+            return code == 0, out or "Изменения проиндексированы."
+        if act == "commit":
+            if not message:
+                return False, "Для commit нужен message."
+            code, out = run_git(["commit", "-m", message] + arg_list, wd)
+            return code == 0, out
+        if act == "stash":
+            code, out = run_git(["stash"] + (arg_list or ["push"]), wd)
+            return code == 0, out or "Сохранено в stash."
+        if act == "checkout":
+            code, out = run_git(["checkout"] + arg_list, wd)
+            return code == 0, out
+        if act == "restore":
+            code, out = run_git(["restore"] + (arg_list or ["."]), wd)
+            return code == 0, out or "Файлы восстановлены."
+        if act == "pull":
+            code, out = run_git(["pull"], wd, timeout=180)
+            return code == 0, out
+        if act == "push":
+            code, out = run_git(["push"] + arg_list, wd, timeout=180)
+            return code == 0, out
+        if act == "remote":
+            code, out = run_git(["remote", "-v"], wd)
+            return code == 0, out or "Remote не настроен."
+        return False, f"Неизвестное действие git: {act}."
+
+    def t_search(self, query: str = "", include: str = "", limit: int = 40,
+                 **_: Any) -> Tuple[bool, str]:
+        if not (query or "").strip():
+            return False, "Пустой запрос."
+        try:
+            lim = max(1, min(int(limit or 40), 200))
+        except (TypeError, ValueError):
+            lim = 40
+        hits = search_code(self.workdir, query, include, lim)
+        return True, format_hits(hits, self.workdir, lim)
+
+    def t_scan(self, path: str = "", **_: Any) -> Tuple[bool, str]:
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        prof = project_profile(base)
+        extra: List[str] = []
+        if prof.has_git:
+            info = git_info(base)
+            if info.get("branch"):
+                extra.append(f"Ветка: {info['branch']}, изменённых файлов: {info['dirty']}"
+                             + (f", коммит: {info['last']}" if info.get("last") else ""))
+        return True, prof.as_text() + ("\n" + "\n".join(extra) if extra else "")
+
+    def t_remember(self, text: str = "", **_: Any) -> Tuple[bool, str]:
+        if not (text or "").strip():
+            return False, "Пустой текст."
+        target_home = self.home or (self.workdir / ".stai")
+        if not append_memory({"home": Path(target_home)}, text):
+            return False, "Не удалось записать память."
+        self.notes.add("remember", text)
+        return True, f"Запомнил: «{_clip(text, 200)}» (файл {Path(target_home) / MEMORY_FILE})."
+
+    def t_lint(self, path: str = "", **_: Any) -> Tuple[bool, str]:
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        files: List[Path] = []
+        if base.is_file():
+            files = [base]
+        else:
+            files = [f for f in self._walk_files(base)
+                     if f.suffix.lower() in (".py", ".json")][:400]
+        problems: List[str] = []
+        checked = 0
+        for f in files:
+            checked += 1
+            rel = self._rel(f)
+            try:
+                text = f.read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                problems.append(f"{rel}: не читается ({e})")
+                continue
+            if f.suffix.lower() == ".py":
+                try:
+                    compile(text, str(f), "exec")
+                except SyntaxError as e:
+                    problems.append(f"{rel}:{e.lineno}: {e.msg}")
+            elif f.suffix.lower() == ".json":
+                try:
+                    json.loads(text)
+                except json.JSONDecodeError as e:
+                    problems.append(f"{rel}:{e.lineno}: {e.msg}")
+        if not problems:
+            return True, f"Проверено файлов: {checked}. Синтаксических ошибок нет."
+        return False, f"Проверено {checked}, проблем: {len(problems)}\n" + "\n".join(problems[:60])
+
+    def t_secrets(self, path: str = "", include: str = "", **_: Any) -> Tuple[bool, str]:
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        found = scan_secrets(base, include)
+        if not found:
+            return True, "Подозрительных секретов не найдено."
+        out = [f"Найдено подозрительных мест: {len(found)}"]
+        for f in found[:120]:
+            try:
+                rel = str(Path(f.path).relative_to(self.workdir)).replace("\\", "/")
+            except ValueError:
+                rel = f.path
+            out.append(f"{rel}:{f.line}: [{f.pattern}] {f.excerpt}")
+            out.append(f"    совет: {f.advice}")
+        return False, "\n".join(out)
+
     def t_read(self, path: str = "", offset: int = 0, limit: int = 0, **_: Any) -> Tuple[bool, str]:
-        p = self._resolve(path)
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
         if not p.is_file():
             if p.is_dir():
                 return False, f"{self._rel(p)} — это папка, используй list_dir."
@@ -2925,29 +4331,51 @@ class AgentTools:
         return True, out + footer
 
     def t_write(self, path: str = "", content: str = "", **_: Any) -> Tuple[bool, str]:
-        p = self._resolve(path)
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if p.is_dir():
+            return False, f"{self._rel(p)} — это папка, а не файл."
         existed = p.exists()
+        if existed and not p.is_file():
+            return False, f"{self._rel(p)} — не обычный файл."
         preview = content if len(content) < 1500 else content[:1500] + "\n… (обрезано)"
         if not self._gate(f"{'перезаписать' if existed else 'создать'} {self._rel(p)}",
                           preview, True):
             return False, "Пользователь отклонил запись файла."
-        p.parent.mkdir(parents=True, exist_ok=True)
-        self.journal.record("write_file", p, "edit" if existed else "create")
-        old_nl = "\r\n" in p.read_text(encoding="utf-8", errors="replace") if existed and p.stat().st_size < 5_000_000 else IS_WINDOWS
-        data = content.replace("\r\n", "\n")
-        if old_nl:
-            data = data.replace("\n", "\r\n")
-        with open(p, "w", encoding="utf-8", newline="") as f:
-            f.write(data)
-        nlines = data.count("\n") + 1
-        return True, f"{'Перезаписан' if existed else 'Создан'} {self._rel(p)} ({nlines} строк, {fmt_bytes(len(data.encode()))})."
+        try:
+            if existed:
+                old = p.read_text(encoding="utf-8", errors="replace")
+                if old == content:
+                    return True, f"{self._rel(p)} уже содержит эти данные — ничего не менял."
+                self.journal.record("write_file", p, "edit")
+            else:
+                self.journal.record("write_file", p, "create")
+            data = self._write_text_preserve(p, content)
+        except OSError as e:
+            return False, f"Не удалось записать {self._rel(p)}: {e}"
+        nlines = data.count("\n") + (0 if data.endswith("\n") else 1)
+        return True, (f"{'Перезаписан' if existed else 'Создан'} {self._rel(p)} "
+                      f"({nlines} строк, {fmt_bytes(len(data.encode()))}).")
 
     def t_edit(self, path: str = "", old_string: str = "", new_string: str = "",
                replace_all: bool = False, **_: Any) -> Tuple[bool, str]:
-        p = self._resolve(path)
+        try:
+            p = self._resolve(path)
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
         if not p.is_file():
             return False, f"Файл не найден: {self._rel(p)}"
+        if not old_string:
+            return False, ("old_string пуст — для перезаписи всего файла используй write_file, "
+                           "а old_string должен быть непустым фрагментом.")
+        old_string = old_string.replace("\r\n", "\n")
+        new_string = new_string.replace("\r\n", "\n")
         text = p.read_text(encoding="utf-8", errors="replace")
+        crlf = "\r\n" in text
+        if crlf:
+            text = text.replace("\r\n", "\n")
         if old_string == new_string:
             return False, "old_string и new_string совпадают."
         cnt = text.count(old_string)
@@ -2961,55 +4389,77 @@ class AgentTools:
         if cnt > 1 and not replace_all:
             return False, (f"Фрагмент встречается {cnt} раз. Сделай old_string уникальнее "
                            "или поставь replace_all=true.")
+        new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
         if not self._gate(f"изменить {self._rel(p)}",
-                          f"- {old_string[:800]}\n+ {new_string[:800]}", True):
+                          diff_preview(text, new_text, 60), True):
             return False, "Пользователь отклонил изменение."
         self.journal.record("edit_file", p, "edit")
-        crlf = "\r\n" in text
-        new_text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-        if crlf:
-            # файл был в CRLF: вернуть переводы строк, иначе они смешаются с LF
-            new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
-        with open(p, "w", encoding="utf-8", newline="") as f:
-            f.write(new_text)
-        return True, f"Изменён {self._rel(p)} (замен: {cnt if replace_all else 1})."
+        try:
+            if crlf:
+                # файл был в CRLF: вернуть переводы строк, иначе они смешаются с LF
+                new_text = new_text.replace("\n", "\r\n")
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(new_text)
+        except OSError as e:
+            return False, f"Не удалось записать {self._rel(p)}: {e}"
+        added, removed = diff_stats(text, new_text.replace("\r\n", "\n"))
+        self.notes.add("edit", f"{self._rel(p)}: +{added}/-{removed}", self._rel(p))
+        return True, (f"Изменён {self._rel(p)} (замен: {cnt if replace_all else 1}, "
+                      f"+{added}/-{removed} строк).")
 
     def t_patch(self, patch: str = "", **_: Any) -> Tuple[bool, str]:
         hunks = parse_patch(patch)
         if not hunks:
             return False, "Не удалось разобрать патч. Нужны строки --- a/file, +++ b/file и @@."
+        # Сначала всё проверяем в памяти — патч атомарный: либо все файлы, либо ни один.
+        prepared: List[Tuple[_FilePatch, Path, str, str]] = []
         results: List[str] = []
         for h in hunks:
             fpath = h.path
-            p = self._resolve(fpath)
-            if not self._gate(f"применить патч к {self._rel(p)}", patch[:2000], True):
-                results.append(f"{self._rel(p)}: отклонено пользователем")
-                continue
+            try:
+                p = self._resolve(fpath)
+            except (PermissionError, ValueError) as e:
+                return False, f"Патч не применён (ничего не изменено): {fpath}: {e}"
+            if p.is_dir():
+                return False, f"Патч не применён: {self._rel(p)} — папка."
             if h.is_new:
                 old = ""
             else:
                 if not p.is_file():
-                    results.append(f"{self._rel(p)}: файл не найден")
-                    continue
+                    return False, f"Патч не применён: файл не найден — {self._rel(p)}"
                 old = p.read_text(encoding="utf-8", errors="replace")
-                if old == "" and h.old_lines and not h.new_lines:
-                    results.append(f"{self._rel(p)}: пустой файл")
-                    continue
             new, msg = _apply_hunks(old, h.hunks, h.is_new)
             if new is None:
-                results.append(f"{self._rel(p)}: {msg}")
-                continue
+                return False, (f"Патч не применён (ничего не изменено): {self._rel(p)}: {msg}\n"
+                               "Разбей патч на части или уточни контекст ханков.")
+            prepared.append((h, p, old, new))
+        if not prepared:
+            return False, "В патче нет изменений."
+        preview = "\n".join(f"  {self._rel(p)}: +{diff_stats(o, n)[0]}/-{diff_stats(o, n)[1]}"
+                            for _, p, o, n in prepared)
+        if not self._gate(f"применить патч ({len(prepared)} файл(ов))", preview, True):
+            return False, "Пользователь отклонил применение патча."
+        for h, p, old, new in prepared:
             existed = p.exists()
-            self.journal.record("apply_patch", p, "edit" if existed else "create")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "w", encoding="utf-8", newline="") as f:
-                f.write(new)
-            results.append(f"{self._rel(p)}: применено ({len(h.hunks)} ханков)")
+            try:
+                self.journal.record("apply_patch", p, "edit" if existed else "create")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "w", encoding="utf-8", newline="") as f:
+                    f.write(new)
+            except OSError as e:
+                results.append(f"{self._rel(p)}: ОШИБКА записи: {e}")
+                continue
+            added, removed = diff_stats(old, new)
+            results.append(f"{self._rel(p)}: применено ({len(h.hunks)} ханков, +{added}/-{removed})")
+            self.notes.add("patch", f"{self._rel(p)}: +{added}/-{removed}", self._rel(p))
         success = all("применено" in r for r in results)
         return success, "\n".join(results)
 
     def t_list(self, path: str = "", **_: Any) -> Tuple[bool, str]:
-        p = self._resolve(path or ".")
+        try:
+            p = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
         if not p.is_dir():
             return False, f"Не папка: {self._rel(p)}"
         items = []
@@ -3047,7 +4497,14 @@ class AgentTools:
         return files
 
     def t_glob(self, pattern: str = "**/*", path: str = "", **_: Any) -> Tuple[bool, str]:
-        base = self._resolve(path or ".")
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
+        if not (pattern or "").strip():
+            return False, "Пустой шаблон."
+        if pattern.count("[") != pattern.count("]"):
+            return False, f"Некорректный шаблон {pattern!r}: непарные скобки [ ]."
         if not base.is_dir():
             return False, f"Не папка: {self._rel(base)}"
         matches = sorted(base.glob(pattern), key=lambda p: str(p))[:500]
@@ -3061,7 +4518,15 @@ class AgentTools:
             rx = re.compile(pattern)
         except re.error as e:
             return False, f"Некорректное регулярное выражение: {e}"
-        base = self._resolve(path or ".")
+        if include:
+            # fnmatch молча не матчит битые маски — предупреждаем явно
+            if any(ch in include for ch in "[]") and not re.match(
+                    r"^[\w.*?/-]*(\[[!^]?[^\]]*\][\w.*?/-]*)*$", include):
+                return False, f"Некорректная маска include {include!r}."
+        try:
+            base = self._resolve(path or ".")
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
         files = [base] if base.is_file() else self._walk_files(base)
         out: List[str] = []
         scanned = 0
@@ -3089,10 +4554,20 @@ class AgentTools:
     def t_shell(self, command: str = "", timeout: int = 0, **_: Any) -> Tuple[bool, str]:
         if not command.strip():
             return False, "Пустая команда."
-        if not self._gate("выполнить команду", command, True):
-            return False, "Пользователь отклонил выполнение команды."
-        to = int(timeout) if timeout else SHELL_TIMEOUT
+        try:
+            to = int(timeout) if timeout else SHELL_TIMEOUT
+        except (TypeError, ValueError):
+            to = SHELL_TIMEOUT
         to = max(5, min(to, 1800))
+        risks = check_dangerous(command)
+        if risks:
+            warn(f"Опасная команда: {'; '.join(risks)}")
+            if not ask_yes_no("Всё равно выполнить?", False):
+                return False, ("Команда отклонена как опасная: " + "; ".join(risks)
+                               + ". Если это действительно нужно — выполните вручную.")
+        if not self._gate("выполнить команду", command +
+                          (f"\n\n⚠ риски: {'; '.join(risks)}" if risks else ""), True):
+            return False, "Пользователь отклонил выполнение команды."
         self.on_event(f"shell: {command}")
         try:
             res = run_shell_command(command, self.workdir, to)
@@ -3379,6 +4854,47 @@ def _parse_tool_args(raw: Any) -> Dict[str, Any]:
     raise ValueError(f"неподдерживаемый тип аргументов {type(raw).__name__}")
 
 
+def _lenient_json(text: str) -> Any:
+    """JSON, как его пишут локальные модели: одинарные кавычки, висячие запятые, мусор.
+
+    Возвращает dict/list или None. Никогда не бросает исключений.
+    """
+    s = (text or "").strip()
+    if not s:
+        return None
+    # срезаем возможные ```json … ``` обёртки
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json|tool_call|xml)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s).strip()
+    candidates: List[str] = [s]
+    m = re.search(r"[\{\[].*[\}\]]", s, re.S)
+    if m:
+        candidates.append(m.group(0))
+    for cand in candidates:
+        for attempt in (cand,
+                        re.sub(r",\s*([}\]])", r"\1", cand),      # висячие запятые
+                        cand.replace("'", '"'),                       # одинарные кавычки
+                        re.sub(r",\s*([}\]])", r"\1", cand.replace("'", '"'))):
+            try:
+                val = json.loads(attempt)
+                if isinstance(val, (dict, list)):
+                    return val
+            except json.JSONDecodeError:
+                continue
+    # крайний случай: питоновский литерал (None/True/False → null/true/false)
+    for cand in candidates:
+        py = re.sub(r"\bnull\b", "None", cand)
+        py = re.sub(r"\btrue\b", "True", py, flags=re.I)
+        py = re.sub(r"\bfalse\b", "False", py, flags=re.I)
+        try:
+            val = ast.literal_eval(py)
+            if isinstance(val, (dict, list)):
+                return val
+        except (ValueError, SyntaxError):
+            continue
+    return None
+
+
 def parse_tool_calls(text: str, valid_names: Sequence[str]) -> Tuple[str, List[ParsedCall]]:
     calls: List[ParsedCall] = []
     valid = set(valid_names)
@@ -3391,12 +4907,7 @@ def parse_tool_calls(text: str, valid_names: Sequence[str]) -> Tuple[str, List[P
         try:
             obj = json.loads(body)
         except json.JSONDecodeError:
-            mm = re.search(r"\{.*\}", body, re.S)
-            if mm:
-                try:
-                    obj = json.loads(mm.group(0))
-                except json.JSONDecodeError:
-                    obj = None
+            obj = _lenient_json(body)
         if obj is None:
             calls.append(ParsedCall("", {}, f"Не разобрал JSON: {_clip(body, 300)}"))
             continue
@@ -3428,14 +4939,16 @@ def parse_tool_calls(text: str, valid_names: Sequence[str]) -> Tuple[str, List[P
             m = re.search(r"```(?:json|tool_call|xml)?\s*(\{\s*[\"']?(?:name|tool)[\"']?\s*:.*?)\s*```",
                           text, re.S)
             if m:
-                try:
-                    obj = json.loads(m.group(1).strip())
-                    if isinstance(obj, dict) and (obj.get("name") or obj.get("tool")):
-                        calls.append(ParsedCall(str(obj.get("name") or obj.get("tool")),
-                                                _parse_tool_args(obj.get("arguments", {}))))
+                obj = _lenient_json(m.group(1).strip())
+                if isinstance(obj, dict) and (obj.get("name") or obj.get("tool")):
+                    name = str(obj.get("name") or obj.get("tool"))
+                    args_raw = (obj.get("arguments") if "arguments" in obj
+                                else obj.get("parameters", obj.get("args", {})))
+                    try:
+                        calls.append(ParsedCall(name, _parse_tool_args(args_raw)))
                         clean = (text[:m.start()] + text[m.end():]).strip()
-                except json.JSONDecodeError:
-                    pass
+                    except ValueError as e:
+                        calls.append(ParsedCall(name, {}, f"Аргументы: {e}"))
     for c in calls:
         if not c.error and c.name not in valid:
             c.error = (f"Неизвестный инструмент '{c.name}'. Доступны: {', '.join(sorted(valid))}.")
@@ -3478,7 +4991,9 @@ def _recover_open_call(body: str, valid: Sequence[str]) -> Tuple[List[ParsedCall
         pos = nxt
     if not calls:
         return calls, -1
-    return calls, len(body) - first_start
+    # конец JSON-объектов относительно НАЧАЛА body (а не first_start) — иначе
+    # текст после вызова терялся бы при вырезании
+    return calls, pos
 
 
 # --------------------------------------------------------------------------- #
@@ -3581,18 +5096,39 @@ class StreamPrinter:
 
 HELP_TEXT = f"""
 {C.BOLD}Команды:{C.RESET}
-  {C.CYAN}/help{C.RESET}            эта справка
-  {C.CYAN}/tools{C.RESET}           список инструментов агента
-  {C.CYAN}/undo{C.RESET}            откатить последнюю группу правок файлов
-  {C.CYAN}/history{C.RESET}         сколько сообщений в контексте
-  {C.CYAN}/files{C.RESET}           файлы в рабочей папке
-  {C.CYAN}/cwd <путь>{C.RESET}      сменить рабочую папку агента
-  {C.CYAN}/yes{C.RESET} | {C.CYAN}/ask{C.RESET}   разрешать правки/команды без вопросов / с вопросами
-  {C.CYAN}/new{C.RESET}             начать новый диалог (контекст очищается)
-  {C.CYAN}/clear{C.RESET}           очистить экран
-  {C.CYAN}/stats{C.RESET}           статистика последнего ответа
-  {C.CYAN}/server{C.RESET}          адрес API llama-server, лог
-  {C.CYAN}/mascot{C.RESET}          показать {MASCOT_NAME} и его анимации
+  {C.CYAN}/help{C.RESET}             эта справка
+  {C.CYAN}/tools{C.RESET}            список инструментов агента
+  {C.CYAN}/undo{C.RESET}             откатить последнюю группу правок файлов
+  {C.CYAN}/diff [файл]{C.RESET}      показать изменения (git или относительно /undo)
+  {C.CYAN}/history{C.RESET}          сообщения и токены в контексте
+  {C.CYAN}/files{C.RESET}            файлы в рабочей папке
+  {C.CYAN}/scan{C.RESET}             анализ проекта: тип, размер, тесты, CI
+  {C.CYAN}/search <запрос>{C.RESET}  умный поиск по коду с рейтингом
+  {C.CYAN}/secrets{C.RESET}          поиск утечек ключей и паролей
+  {C.CYAN}/git [аргументы]{C.RESET}  состояние репозитория / git-команда
+  {C.CYAN}/test{C.RESET}             запустить тесты проекта
+  {C.CYAN}/deps [install]{C.RESET}   зависимости: проверка / установка недостающих
+  {C.CYAN}/stat{C.RESET}             статистика кода: строки, файлы, расширения
+  {C.CYAN}/health{C.RESET}           полный отчёт: профиль, git, тесты, секреты
+  {C.CYAN}/export [файл]{C.RESET}    выгрузить диалог в Markdown
+  {C.CYAN}/template <имя> [папка]{C.RESET}  шаблон проекта (python-cli, web-static, …)
+  {C.CYAN}/cwd <путь>{C.RESET}       сменить рабочую папку агента
+  {C.CYAN}/yes{C.RESET} | {C.CYAN}/ask{C.RESET}    разрешать правки/команды без вопросов / с вопросами
+{C.BOLD}Память и сессии:{C.RESET}
+  {C.CYAN}/memory [факт]{C.RESET}    показать память или запомнить факт
+  {C.CYAN}/notes [фильтр]{C.RESET}   журнал находок агента по проекту
+  {C.CYAN}/rules [init]{C.RESET}     правила проекта (AGENTS.md) — агент их соблюдает
+  {C.CYAN}/save [имя]{C.RESET}       сохранить сессию
+  {C.CYAN}/sessions{C.RESET}         список сохранённых сессий
+  {C.CYAN}/resume <id>{C.RESET}      продолжить сессию
+{C.BOLD}Настройки:{C.RESET}
+  {C.CYAN}/profile save|load|delete <имя>{C.RESET}   профили параметров модели
+  {C.CYAN}/profiles{C.RESET}         список профилей
+  {C.CYAN}/server{C.RESET}           адрес API llama-server, лог
+  {C.CYAN}/stats{C.RESET}            статистика последнего ответа
+  {C.CYAN}/new{C.RESET}              начать новый диалог (контекст очищается)
+  {C.CYAN}/clear{C.RESET}            очистить экран
+  {C.CYAN}/mascot{C.RESET}           показать {MASCOT_NAME} и его анимации
   {C.CYAN}/exit{C.RESET} | {C.CYAN}/quit{C.RESET}    выход
 Multi-line ввод: заканчивайте строку символом {C.BOLD}\\{C.RESET} или пишите в тройных кавычках.
 Приглашение: {C.BOLD}>{C.RESET} обычный ввод, {C.BOLD}!{C.RESET} — выполнить shell-команду вручную.
@@ -3610,8 +5146,13 @@ class ChatSession:
         self.messages: List[Dict[str, Any]] = []
         self.last_stats: Dict[str, Any] = {}
         self._trimmed_notice = False
+        self._session_id = new_session_id()
         self._sys_prompt = self._build_system_prompt()
         self.tools.new_turn()
+
+    # ------------------------------------------------------------- промпт -- #
+    def _home(self) -> Path:
+        return Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
 
     def _build_system_prompt(self) -> str:
         names = ", ".join(t.name for t in self.tools.tools.values())
@@ -3620,7 +5161,31 @@ class ChatSession:
                f"{'PowerShell' if IS_WINDOWS else os.environ.get('SHELL', '/bin/sh')}\n"
                f"Режим разрешений: {self.tools._write_policy()} (правки файлов и команды "
                f"оболочки {'подтверждаются пользователем' if self.tools.approve else 'выполняются сразу'}).")
-        return SYSTEM_PROMPT.replace("{tools}", names) + env
+        if self.tools.sandbox:
+            env += "\nПесочница: разрешены только пути внутри рабочей папки."
+        base = SYSTEM_PROMPT.replace("{tools}", names) + env
+        # память проекта — то, что пользователь просил помнить всегда
+        mem = parse_memory_bullets(read_memory({"home": self._home()}))
+        if mem:
+            base += ("\n\n# Память проекта (факты от пользователя, учитывай их)\n"
+                     + "\n".join(f"- {m}" for m in mem[-40:]))
+        # правила проекта/пользователя
+        rules = load_rules({"home": self._home()}, self.tools.workdir)
+        if rules:
+            base += "\n\n# Правила, которым нужно следовать\n" + rules
+        # свежие заметки агента о проекте
+        if self.tools.notes:
+            recent = self.tools.notes.recent(8)
+            if recent:
+                base += ("\n\n# Недавние находки (журнал этого проекта)\n"
+                         + "\n".join(f"- [{n.kind}] {n.text}" for n in recent))
+        return base
+
+    def refresh_prompt(self) -> None:
+        try:
+            self._sys_prompt = self._build_system_prompt()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ UI #
     def _ask_approval(self, desc: str, body: str) -> bool:
@@ -3629,10 +5194,11 @@ class ChatSession:
         print()
         print(f"{C.BYELLOW}┌─ требуется разрешение ─────────────────────────────{C.RESET}")
         print(f"{C.BYELLOW}│{C.RESET} {C.BOLD}{desc}{C.RESET}")
-        for ln in lines[:25]:
-            print(f"{C.BYELLOW}│{C.RESET} {_clip(ln, 160)}")
-        if len(lines) > 25:
-            print(f"{C.BYELLOW}│{C.RESET} {C.GREY}… ещё {len(lines) - 25} строк{C.RESET}")
+        for ln in lines[:30]:
+            color = C.BGREEN if ln.startswith("+") else (C.BRED if ln.startswith("-") else "")
+            print(f"{C.BYELLOW}│{C.RESET} {color}{_clip(ln, 160)}{C.RESET}")
+        if len(lines) > 30:
+            print(f"{C.BYELLOW}│{C.RESET} {C.GREY}… ещё {len(lines) - 30} строк{C.RESET}")
         print(f"{C.BYELLOW}└────────────────────────────────────────────────────{C.RESET}")
         while True:
             try:
@@ -3646,10 +5212,7 @@ class ChatSession:
             if ans in ("a", "all", "always", "в", "всё", "все"):
                 self.tools.approve = False
                 note("Дальше правки и команды выполняются без подтверждений.")
-                try:
-                    self._sys_prompt = self._build_system_prompt()
-                except Exception:
-                    pass
+                self.refresh_prompt()
                 return True
             if ans in ("", "y", "yes", "д", "да", "1"):
                 return True
@@ -3671,11 +5234,14 @@ class ChatSession:
             return False, "Ошибка вызова: " + call.error
         tool = self.tools.tools.get(call.name)
         if not tool:
-            return False, f"Неизвестный инструмент: {call.name}"
+            return False, (f"Неизвестный инструмент: {call.name}. "
+                           f"Доступны: {', '.join(sorted(self.tools.tools))}.")
         try:
             return tool.run(**call.args)
         except TypeError as e:
             return False, f"Неверные аргументы для {call.name}: {e}"
+        except (PermissionError, ValueError) as e:
+            return False, str(e)
         except Exception as e:  # noqa: BLE001 — инструмент не должен ронять агент
             return False, f"{type(e).__name__}: {e}"
 
@@ -3685,59 +5251,78 @@ class ChatSession:
             self._send_loop(user_text)
         finally:
             self.tools.journal.flush()
+            self._autosave("после хода")
+
+    def _stream_once(self, payload: List[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+        printer = StreamPrinter()
+        extra: Dict[str, Any] = {}
+        with MascotAnim("модель думает") as spin:
+            first = {"done": False}
+
+            def on_token(tok: str) -> None:
+                if not first["done"]:
+                    first["done"] = True
+                    spin.stop()
+                    if _live_terminal():
+                        sys.stdout.write(f"{C.BMAGENTA}{Mascot.line('think')}{C.RESET} ")
+                        sys.stdout.flush()
+                printer.feed(tok)
+
+            try:
+                text, extra, _ = self.client.stream(payload, on_token)
+            except KeyboardInterrupt:
+                self.client.cancel()
+                raise
+            except RuntimeError as e:
+                printer.finish()
+                raise
+        text = printer.finish()
+        return text, extra
 
     def _send_loop(self, user_text: str) -> None:
         self.tools.new_turn()
         self.messages.append({"role": "user", "content": user_text})
         self._trim_history()
         step = 0
+        retries = 0
         while True:
             step += 1
             if step > MAX_AGENT_STEPS:
                 warn(f"Достигнут лимит {MAX_AGENT_STEPS} шагов агента. /new — начать заново.")
                 return
             payload = [{"role": "system", "content": self._sys_prompt}] + self.messages
-            printer = StreamPrinter()
-            extra: Dict[str, Any] = {}
-            text = ""
             try:
-                with MascotAnim("модель думает") as spin:
-                    first = {"done": False}
-
-                    def on_token(tok: str) -> None:
-                        if not first["done"]:
-                            first["done"] = True
-                            spin.stop()
-                            if _live_terminal():
-                                sys.stdout.write(f"{C.BMAGENTA}{Mascot.line('think')}{C.RESET} ")
-                                sys.stdout.flush()
-                        printer.feed(tok)
-
-                    try:
-                        text, extra, _ = self.client.stream(payload, on_token)
-                    except KeyboardInterrupt:
-                        self.client.cancel()
-                        raise
-                    except RuntimeError as e:
-                        printer.finish()
-                        raise
+                text, extra = self._stream_once(payload)
             except KeyboardInterrupt:
                 print()
                 warn("Прервано пользователем.")
                 self.messages.append({"role": "assistant", "content": "(ответ прерван)"})
                 return
             except RuntimeError as e:
+                # авто-повтор при переполнении контекста: обрезаем и пробуем ещё раз
+                if ("контекст" in str(e).lower() or "context" in str(e).lower()
+                        or " 400" in str(e)) and retries < 2 and len(self.messages) > 4:
+                    retries += 1
+                    self.messages = self.messages[-(len(self.messages) // 2):]
+                    while self.messages and self.messages[0].get("role") in ("tool", "assistant"):
+                        self.messages.pop(0)
+                    warn(f"Контекст переполнен — сокращаю историю до {len(self.messages)} "
+                         f"сообщений и повторяю ({retries}/2).")
+                    continue
                 err(str(e))
                 self._maybe_recover(e)
                 return
-            text = printer.finish()
-            self.last_stats = {
-                "prompt_tokens": extra.get("prompt_tokens"),
-                "completion_tokens": extra.get("completion_tokens"),
-                "tok_per_s": extra.get("tok_per_s"),
-                "first_token_ts": extra.get("first_token_ts"),
-                "steps": step,
-            }
+            retries = 0
+            try:
+                self.last_stats = {
+                    "prompt_tokens": extra.get("prompt_tokens"),
+                    "completion_tokens": extra.get("completion_tokens"),
+                    "tok_per_s": extra.get("tok_per_s"),
+                    "first_token_ts": extra.get("first_token_ts"),
+                    "steps": step,
+                }
+            except Exception:
+                self.last_stats = {"steps": step}
             clean, calls = parse_tool_calls(text, list(self.tools.tools.keys()))
             if not calls:
                 self.messages.append({"role": "assistant", "content": clean if clean else text})
@@ -3773,6 +5358,7 @@ class ChatSession:
                 })
             self._trim_history()
 
+
     @staticmethod
     def _brief_args(call: ParsedCall) -> str:
         a = call.args or {}
@@ -3807,98 +5393,739 @@ class ChatSession:
                  "или запустите с большим --ctx.")
 
     def _trim_history(self) -> None:
+        changed = False
         if len(self.messages) > MAX_HISTORY_MESSAGES:
             cut = len(self.messages) - MAX_HISTORY_MESSAGES
-            while cut < len(self.messages) and self.messages[cut].get("role") == "tool":
+            # не начинаем историю с tool — он относится к предыдущему assistant
+            while cut < len(self.messages) and self.messages[cut].get("role") in ("tool", "assistant"):
                 cut += 1
             self.messages = self.messages[cut:]
-            if not self._trimmed_notice:
-                self._trimmed_notice = True
-                note(f"Контекст сокращён до последних {len(self.messages)} сообщений "
-                     f"(/new — начать новый диалог).")
+            changed = True
+        # второй ограничитель — бюджет токенов (если контекст задан)
+        budget = int(self.cfg.get("ctx") or 0)
+        if budget > 0:
+            reserve = 512 + estimate_tokens(self._sys_prompt)
+            fit, dropped = fit_messages(self.messages, max(256, budget - reserve))
+            if dropped:
+                self.messages = fit
+                changed = True
+        if changed and not self._trimmed_notice:
+            self._trimmed_notice = True
+            note(f"Контекст сокращён до последних {len(self.messages)} сообщений "
+                 f"(/new — начать новый диалог).")
 
     # --------------------------------------------------------- slash-команды #
+    def _cmd_help(self) -> None:
+        Mascot.draw_help()
+        print(HELP_TEXT)
+
+    def _cmd_tools(self) -> None:
+        print(f"{C.BOLD}Инструменты агента ({len(self.tools.tools)}):{C.RESET}")
+        for t in self.tools.tools.values():
+            mark = f"{C.BYELLOW}(пишет){C.RESET}" if t.write else ""
+            print(f"  {C.MAGENTA}{t.name:<13}{C.RESET} {mark} {t.description}")
+
+    def _cmd_undo(self) -> None:
+        self.tools.journal.flush()
+        n = self.tools.journal.undo_last()
+        if n:
+            ok(f"Откачено изменений: {n}")
+        else:
+            note("Нечего откатывать.")
+
+    def _cmd_history(self) -> None:
+        roles: Dict[str, int] = {}
+        for m in self.messages:
+            roles[m["role"]] = roles.get(m["role"], 0) + 1
+        toks = messages_tokens(self.messages)
+        print("  " + (", ".join(f"{k}: {v}" for k, v in roles.items()) or "пусто"))
+        print(f"  ≈{toks} токенов в контексте")
+
+    def _cmd_files(self) -> None:
+        success, res = self.tools.t_list(".")
+        print(res)
+
+    def _cmd_cwd(self, arg: str) -> None:
+        if not arg:
+            print(f"  {self.tools.workdir}")
+            return
+        p = Path(arg).expanduser().resolve()
+        if p.is_dir():
+            self.tools.workdir = p
+            self._sys_prompt = self._build_system_prompt()
+            ok(f"Рабочая папка: {p}")
+        else:
+            err("Папка не найдена.")
+
+    def _cmd_yes(self) -> None:
+        self.tools.approve = False
+        self.tools.readonly = False
+        self.cfg["approve"] = False
+        self._sys_prompt = self._build_system_prompt()
+        ok("Правки и команды выполняются без подтверждений (в этой сессии).")
+
+    def _cmd_ask(self) -> None:
+        self.tools.approve = True
+        self.tools.readonly = False
+        self.cfg["approve"] = True
+        self._sys_prompt = self._build_system_prompt()
+        ok("Правки и команды будут подтверждаться.")
+
+    def _cmd_new(self) -> None:
+        if self.messages:
+            self._autosave("перед /new")
+        self.messages.clear()
+        self.tools.todos = []
+        self._trimmed_notice = False
+        self.tools.new_turn()
+        ok("Новый диалог.")
+
+    def _cmd_stats(self) -> None:
+        s = self.last_stats or {}
+        print(f"  токенов промпта: {s.get('prompt_tokens')}, "
+              f"сгенерировано: {s.get('completion_tokens')}, "
+              f"скорость: {s.get('tok_per_s') and round(s['tok_per_s'], 1)} т/с, "
+              f"шагов агента: {s.get('steps')}")
+        print(f"  контекст: ≈{messages_tokens(self.messages)} токенов, "
+              f"сообщений: {len(self.messages)}, лимит ctx: {self.cfg.get('ctx') or 'из модели'}")
+
+    def _cmd_server(self) -> None:
+        print(f"  API: {self.server.base}")
+        print(f"  модель: {self.model_path}")
+        print(f"  лог: {self.server.log_path}")
+
+    def _cmd_memory(self, arg: str) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        if not arg:
+            mem = read_memory({"home": home})
+            if not mem.strip():
+                note("Память пуста. Добавить: /memory <факт>")
+                return
+            print(mem)
+            return
+        if append_memory({"home": home}, arg):
+            ok(f"Запомнил: «{_clip(arg, 160)}»")
+        else:
+            err("Пустой факт.")
+
+    def _cmd_notes(self, arg: str) -> None:
+        if not self.tools.notes:
+            note("Заметки недоступны (нет папки программы).")
+            return
+        items = self.tools.notes.search(arg) if arg else self.tools.notes.recent(15)
+        if not items:
+            note("Заметок нет.")
+            return
+        for n in items:
+            print(f"  {C.GREY}{n.ts}{C.RESET} [{C.CYAN}{n.kind}{C.RESET}] {n.text}")
+
+    def _cmd_save(self, arg: str) -> None:
+        sid = arg or self._session_id
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        save_session({"home": home}, sid, self.messages,
+                     {"workdir": str(self.tools.workdir), "model": str(self.model_path)})
+        ok(f"Сессия сохранена: {sid}")
+
+    def _cmd_sessions(self) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        items = list_sessions({"home": home})
+        if not items:
+            note("Сохранённых сессий нет. /save сохранит текущую.")
+            return
+        for it in items:
+            print(f"  {C.CYAN}{it['id']}{C.RESET}  {it['saved'][:16]}  "
+                  f"{it['count']} сообщ.  {C.GREY}{_clip(it['first'], 60)}{C.RESET}")
+
+    def _cmd_resume(self, arg: str) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        if not arg:
+            self._cmd_sessions()
+            return
+        msgs = load_session({"home": home}, arg)
+        if msgs is None:
+            err(f"Сессия не найдена: {arg}")
+            return
+        self.messages = msgs
+        self._session_id = arg
+        self._trimmed_notice = False
+        self.tools.new_turn()
+        ok(f"Загружена сессия {arg}: {len(msgs)} сообщений.")
+
+    def _cmd_profiles(self) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        prof = load_profiles({"home": home})
+        if not prof:
+            note("Профилей нет. Сохранить текущие настройки: /profile save <имя>")
+            return
+        for name, data in prof.items():
+            keys = ", ".join(f"{k}={v}" for k, v in data.items() if k != "saved")
+            print(f"  {C.CYAN}{name}{C.RESET}: {keys}")
+
+    def _cmd_profile(self, arg: str) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        parts = arg.split()
+        if not parts:
+            self._cmd_profiles()
+            return
+        sub = parts[0].lower()
+        name = parts[1] if len(parts) > 1 else DEFAULT_PROFILE
+        if sub in ("save", "с"):
+            save_profile({"home": home}, name, self.cfg)
+            ok(f"Профиль «{name}» сохранён.")
+        elif sub in ("load", "use", "прим"):
+            data = apply_profile({"home": home}, name)
+            if data is None:
+                err(f"Профиль не найден: {name}")
+                return
+            self.cfg.update(data)
+            ok(f"Профиль «{name}» применён (перезапустите сервер для новых параметров: /restart).")
+        elif sub in ("delete", "del", "rm"):
+            prof = load_profiles({"home": home})
+            if name in prof:
+                prof.pop(name)
+                profiles_path({"home": home}).write_text(
+                    json.dumps({"profiles": prof}, ensure_ascii=False, indent=2), encoding="utf-8")
+                ok(f"Профиль «{name}» удалён.")
+            else:
+                err(f"Профиль не найден: {name}")
+        else:
+            note("Использование: /profile save|load|delete <имя>")
+
+    def _cmd_git(self, arg: str) -> None:
+        info = git_info(self.tools.workdir)
+        if not info["ok"]:
+            warn("Рабочая папка не git-репозиторий.")
+            return
+        print(f"  ветка: {info['branch'] or '?'}, изменённых файлов: {info['dirty']}"
+              + (f", ↑{info['ahead']} ↓{info['behind']}" if info['ahead'] or info['behind'] else ""))
+        if info["last"]:
+            print(f"  последний коммит: {info['last']}")
+        if not arg:
+            print(git_diff_summary(self.tools.workdir))
+        else:
+            print(run_git(arg.split(), self.tools.workdir)[1])
+
+    def _cmd_scan(self) -> None:
+        prof = project_profile(self.tools.workdir)
+        print(prof.as_text())
+
+    def _cmd_diff(self, arg: str) -> None:
+        if arg:
+            try:
+                p = self.tools._resolve(arg)
+            except (PermissionError, ValueError) as e:
+                err(str(e))
+                return
+            if p.is_file():
+                try:
+                    cur = p.read_text(encoding="utf-8", errors="replace")
+                except OSError as e:
+                    err(str(e))
+                    return
+                stash = None
+                for e in reversed(self.tools.journal._load()):
+                    if e.get("path") == str(p) and e.get("stash"):
+                        stash = e["stash"]
+                        break
+                if not stash or not Path(stash).exists():
+                    note("Нет сохранённой исходной версии этого файла (правок не было).")
+                    return
+                old = Path(stash).read_text(encoding="utf-8", errors="replace")
+                print(diff_preview(old, cur, 200) or "(изменений нет)")
+                return
+        print(git_diff(self.tools.workdir) if git_available(self.tools.workdir)
+              else "Не git-репозиторий — укажите файл: /diff путь")
+
+    def _cmd_rules(self, arg: str) -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        rules = load_rules({"home": home}, self.tools.workdir)
+        if arg == "init":
+            path = init_rules_template({"home": home}, self.tools.workdir)
+            ok(f"Создан {path} — отредактируйте его, и агент будет следовать правилам.")
+            return
+        if not rules.strip():
+            note("Правил нет. /rules init — создать AGENTS.md")
+            return
+        print(rules)
+
+    def _cmd_search(self, arg: str) -> None:
+        if not arg:
+            note("Использование: /search <запрос>")
+            return
+        hits = search_code(self.tools.workdir, arg, limit=25)
+        print(format_hits(hits, self.tools.workdir, 25))
+
+    def _cmd_secrets(self) -> None:
+        found = scan_secrets(self.tools.workdir)
+        if not found:
+            ok("Секретов не найдено.")
+            return
+        warn(f"Найдено подозрительных мест: {len(found)}")
+        for f in found[:40]:
+            print(f"  {f.path}:{f.line}: [{f.pattern}]")
+
+    def _cmd_test(self) -> None:
+        runner = detect_test_runner(self.tools.workdir)
+        if not runner:
+            warn("Тестов не видно. Ожидаются tests/, pytest.ini, npm test, Cargo.toml, go.mod.")
+            return
+        note(f"Запускаю тесты ({runner})…")
+        res = run_tests(self.tools.workdir)
+        if res.ok:
+            ok(f"Тесты прошли: exit {res.code} за {res.duration:.1f} с")
+        else:
+            err(f"Тесты упали: exit {res.code} за {res.duration:.1f} с")
+        print(_clip(res.output or "(нет вывода)", 6000))
+
+    def _cmd_deps(self, arg: str) -> None:
+        ok_, out = self.tools.t_deps(action=arg)
+        print(out) if ok_ else warn(out)
+
+    def _cmd_stats_cmd(self) -> None:
+        ok_, out = self.tools.t_stats()
+        print(out)
+
+    def _cmd_health(self) -> None:
+        print(health_report(self.tools.workdir))
+
+    def _cmd_export(self, arg: str) -> None:
+        name = arg or f"stai-chat-{datetime.now():%Y%m%d-%H%M}.md"
+        path = Path(name)
+        if not path.is_absolute():
+            path = self.tools.workdir / path
+        try:
+            save_export(path, export_markdown(self.messages, title=f"Диалог stai — {self._session_id}"))
+        except OSError as e:
+            err(f"Не удалось сохранить: {e}")
+            return
+        ok(f"Экспорт: {path}")
+
+    def _cmd_template(self, arg: str) -> None:
+        parts = arg.split()
+        if not parts:
+            print("Шаблоны: " + ", ".join(TEMPLATES))
+            print("Использование: /template <имя> [папка] [название]")
+            return
+        tpl = parts[0]
+        dest = Path(parts[1]) if len(parts) > 1 else self.tools.workdir
+        name = parts[2] if len(parts) > 2 else dest.name
+        if not dest.is_absolute():
+            dest = self.tools.workdir / dest
+        try:
+            n = scaffold_template(tpl, name, dest)
+        except (ValueError, OSError) as e:
+            err(str(e))
+            return
+        ok(f"Шаблон {tpl}: создано файлов {n} в {dest}")
+
+    def _cmd_mascot(self) -> None:
+        Mascot.draw_help()
+        Mascot.wave()
+        Mascot.run()
+        Mascot.jump()
+        note(f"{MASCOT_NAME}: мигаю и барабаню лапами, когда модель думает, "
+             f"радуюсь успешным правкам и грущу, если что-то сломалось.")
+
+    def _autosave(self, why: str = "") -> None:
+        home = Path(self.cfg.get("_home") or self.tools.home or self.tools.workdir)
+        try:
+            save_session({"home": home}, self._session_id, self.messages,
+                         {"workdir": str(self.tools.workdir), "model": str(self.model_path),
+                          "why": why})
+        except Exception:
+            pass
+
     def handle_slash(self, line: str) -> None:
         parts = line.strip().split()
         cmd = parts[0].lower()
-        arg = line.strip()[len(cmd):].strip()
+        arg = line.strip()[len(parts[0]):].strip()
         if cmd in ("/exit", "/quit", "/q"):
+            if self.messages:
+                self._autosave("выход")
             raise SystemExit(0)
-        if cmd not in ("/help", "/h", "/?", "/tools", "/undo", "/history", "/files",
-                       "/cwd", "/yes", "/ask", "/new", "/clear", "/stats", "/server",
-                       "/mascot"):
-            warn(f"Неизвестная команда {cmd}. /help")
-            return
-        if cmd in ("/help", "/h", "/?"):
-            Mascot.draw_help()
-            print(HELP_TEXT)
-        elif cmd == "/tools":
-            print(f"{C.BOLD}Инструменты агента:{C.RESET}")
-            for t in self.tools.tools.values():
-                mark = f"{C.BYELLOW}(пишет){C.RESET}" if t.write else ""
-                print(f"  {C.MAGENTA}{t.name:<12}{C.RESET} {mark} {t.description}")
-        elif cmd == "/undo":
-            self.tools.journal.flush()
-            n = self.tools.journal.undo_last()
-            if n:
-                ok(f"Откачено изменений: {n}")
-            else:
-                note("Нечего откатывать.")
-        elif cmd == "/history":
-            roles: Dict[str, int] = {}
-            for m in self.messages:
-                roles[m["role"]] = roles.get(m["role"], 0) + 1
-            print("  " + ", ".join(f"{k}: {v}" for k, v in roles.items()) or "пусто")
-        elif cmd == "/files":
-            success, res = self.tools.t_list(".")
-            print(res)
-        elif cmd == "/cwd":
-            if not arg:
-                print(f"  {self.tools.workdir}")
-            else:
-                p = Path(arg).expanduser().resolve()
-                if p.is_dir():
-                    self.tools.workdir = p
-                    self._sys_prompt = self._build_system_prompt()
-                    ok(f"Рабочая папка: {p}")
-                else:
-                    err("Папка не найдена.")
-        elif cmd == "/yes":
-            self.tools.approve = False
-            self.tools.readonly = False
-            self.cfg["approve"] = False
-            self._sys_prompt = self._build_system_prompt()
-            ok("Правки и команды выполняются без подтверждений (в этой сессии).")
-        elif cmd == "/ask":
-            self.tools.approve = True
-            self.tools.readonly = False
-            self.cfg["approve"] = True
-            self._sys_prompt = self._build_system_prompt()
-            ok("Правки и команды будут подтверждаться.")
-        elif cmd == "/new":
-            self.messages.clear()
-            self.tools.todos = []
-            self.tools.new_turn()
-            ok("Новый диалог.")
-        elif cmd == "/clear":
+        handlers: Dict[str, Callable[[], None]] = {
+            "/help": self._cmd_help, "/h": self._cmd_help, "/?": self._cmd_help,
+            "/tools": self._cmd_tools, "/undo": self._cmd_undo, "/history": self._cmd_history,
+            "/files": self._cmd_files, "/yes": self._cmd_yes, "/ask": self._cmd_ask,
+            "/new": self._cmd_new, "/stats": self._cmd_stats, "/server": self._cmd_server,
+            "/notes": lambda: self._cmd_notes(arg), "/save": lambda: self._cmd_save(arg),
+            "/sessions": self._cmd_sessions, "/profiles": self._cmd_profiles,
+            "/scan": self._cmd_scan, "/secrets": self._cmd_secrets, "/mascot": self._cmd_mascot,
+            "/test": self._cmd_test, "/health": self._cmd_health,
+        }
+        if cmd in ("/clear",):
             os.system("cls" if IS_WINDOWS else "clear")
-        elif cmd == "/stats":
-            s = self.last_stats or {}
-            print(f"  токенов промпта: {s.get('prompt_tokens')}, "
-                  f"сгенерировано: {s.get('completion_tokens')}, "
-                  f"скорость: {s.get('tok_per_s') and round(s['tok_per_s'], 1)} т/с, "
-                  f"шагов агента: {s.get('steps')}")
-        elif cmd == "/server":
-            print(f"  API: {self.server.base}")
-            print(f"  модель: {self.model_path}")
-            print(f"  лог: {self.server.log_path}")
-        elif cmd == "/mascot":
-            Mascot.draw_help()
-            Mascot.wave()
-            Mascot.run()
-            Mascot.jump()
-            note(f"{MASCOT_NAME}: мигаю и барабаню лапами, когда модель думает, "
-                 f"радуюсь успешным правкам и грущу, если что-то сломалось.")
+            return
+        if cmd in handlers:
+            handlers[cmd]()
+            return
+        if cmd == "/cwd":
+            self._cmd_cwd(arg)
+        elif cmd == "/memory":
+            self._cmd_memory(arg)
+        elif cmd == "/resume":
+            self._cmd_resume(arg)
+        elif cmd == "/profile":
+            self._cmd_profile(arg)
+        elif cmd == "/git":
+            self._cmd_git(arg)
+        elif cmd == "/diff":
+            self._cmd_diff(arg)
+        elif cmd == "/rules":
+            self._cmd_rules(arg)
+        elif cmd == "/search":
+            self._cmd_search(arg)
+        elif cmd == "/deps":
+            self._cmd_deps(arg)
+        elif cmd == "/export":
+            self._cmd_export(arg)
+        elif cmd == "/template":
+            self._cmd_template(arg)
+        elif cmd == "/stat":
+            self._cmd_stats_cmd()
+        elif cmd == "/restart":
+            note("Перезапуск сервера: закройте и запустите stai заново (параметры модели "
+                 "меняются только при старте).")
+        else:
+            warn(f"Неизвестная команда {cmd}. /help")
+
+
+
+# --------------------------------------------------------------------------- #
+#             ЭКСПОРТ, ШАБЛОНЫ, ЗАПУСК ТЕСТОВ, ЗАВИСИМОСТИ, СТАТИСТИКА
+# --------------------------------------------------------------------------- #
+
+def export_markdown(messages: List[Dict[str, Any]], title: str = "Диалог stai") -> str:
+    """Диалог → читаемый Markdown (для issue/README/заметок)."""
+    out = [f"# {title}", "", f"_Выгружено: {datetime.now():%Y-%m-%d %H:%M}_", ""]
+    for m in messages:
+        role = str(m.get("role") or "")
+        content = str(m.get("content") or "")
+        if role == "system":
+            continue
+        if role == "user":
+            out += ["## 👤 Пользователь", "", content, ""]
+        elif role == "assistant":
+            out += ["## 🤖 Агент", "", content, ""]
+        elif role == "tool":
+            name = m.get("name") or "tool"
+            snippet = content if len(content) < 3000 else content[:1500] + "\n…\n" + content[-1000:]
+            out += [f"<details><summary>🔧 {name}</summary>", "", "```", snippet, "```", "",
+                    "</details>", ""]
+    return "\n".join(out)
+
+
+def save_export(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+TEMPLATES: Dict[str, Dict[str, str]] = {
+    "python-cli": {
+        "README.md": "# {name}\n\nCLI на Python.\n\n```\npython -m {module} --help\n```\n",
+        "pyproject.toml": '[project]\nname = "{name}"\nversion = "0.1.0"\n'
+                          'requires-python = ">=3.8"\n'
+                          'dependencies = []\n\n[project.scripts]\n{name} = "{module}.cli:main"\n',
+        "src/{module}/__init__.py": '__version__ = "0.1.0"\n',
+        "src/{module}/cli.py": '"""Точка входа {name}."""\n\nimport argparse\n\n\n'
+                               'def main(argv=None) -> int:\n'
+                               '    ap = argparse.ArgumentParser(prog="{name}")\n'
+                               '    ap.add_argument("--version", action="version", version="0.1.0")\n'
+                               '    ap.parse_args(argv)\n    print("Привет из {name}!")\n    return 0\n\n\n'
+                               'if __name__ == "__main__":\n    raise SystemExit(main())\n',
+        "tests/test_smoke.py": "from {module}.cli import main\n\n\n"
+                               "def test_main():\n    assert main([]) == 0\n",
+    },
+    "python-lib": {
+        "README.md": "# {name}\n\nБиблиотека на Python.\n",
+        "pyproject.toml": '[project]\nname = "{name}"\nversion = "0.1.0"\n'
+                          'requires-python = ">=3.8"\n',
+        "src/{module}/__init__.py": '"""Пакет {name}."""\n\n__version__ = "0.1.0"\n',
+        "src/{module}/core.py": '"""Основная логика."""\n\n\ndef hello(name: str = "мир") -> str:\n'
+                                '    return f"Привет, {name}!"\n',
+        "tests/test_core.py": "from {module}.core import hello\n\n\n"
+                              "def test_hello():\n    assert hello() == \"Привет, мир!\"\n",
+    },
+    "cli-tool": {
+        "README.md": "# {name}\n\nИнструмент командной строки.\n",
+        "main.py": '#!/usr/bin/env python3\n"""CLI {name}."""\n\nimport sys\n\n\n'
+                   'def main(argv=None) -> int:\n'
+                   '    argv = list(sys.argv[1:] if argv is None else argv)\n'
+                   '    if not argv or argv[0] in ("-h", "--help"):\n'
+                   '        print(__doc__)\n        return 0\n'
+                   '    print("аргументы:", argv)\n    return 0\n\n\n'
+                   'if __name__ == "__main__":\n    raise SystemExit(main())\n',
+    },
+    "web-static": {
+        "index.html": '<!doctype html>\n<html lang="ru">\n<head>\n'
+                      '<meta charset="utf-8">\n<meta name="viewport" content="width=device-width">\n'
+                      '<title>{name}</title>\n<link rel="stylesheet" href="style.css">\n</head>\n'
+                      '<body>\n<h1>{name}</h1>\n<p>Готово к работе.</p>\n'
+                      '<script src="app.js"></script>\n</body>\n</html>\n',
+        "style.css": ":root { color-scheme: light dark; }\n"
+                     "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; }\n",
+        "app.js": 'console.log("{name} загружен");\n',
+    },
+}
+
+
+def scaffold_template(template: str, name: str, dest: Path) -> int:
+    """Разворачивает шаблон в dest. Возвращает число созданных файлов."""
+    tpl = TEMPLATES.get(template)
+    if tpl is None:
+        raise ValueError(f"Неизвестный шаблон '{template}'. Есть: {', '.join(TEMPLATES)}")
+    safe_name = re.sub(r"[^\w.-]+", "_", name).strip("_") or "project"
+    module = re.sub(r"[^\w]+", "_", safe_name).lower()
+    count = 0
+    for rel, content in tpl.items():
+        target = dest / rel.replace("{module}", module)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            continue
+        target.write_text(content.replace("{name}", safe_name).replace("{module}", module),
+                          encoding="utf-8")
+        count += 1
+    return count
+
+
+@dataclass
+class TestRun:
+    ok: bool
+    runner: str
+    code: int
+    output: str
+    duration: float
+
+
+def detect_test_runner(root: Path) -> Optional[str]:
+    root = Path(root)
+    if (root / "pytest.ini").is_file() or (root / "pyproject.toml").is_file() or \
+       (root / "tests").is_dir() or (root / "conftest.py").is_file():
+        if any(root.rglob("test_*.py")) or any(root.rglob("*_test.py")):
+            return "pytest"
+    if (root / "package.json").is_file():
+        try:
+            data = json.loads((root / "package.json").read_text(encoding="utf-8", errors="replace"))
+            scripts = data.get("scripts") or {}
+            if "test" in scripts:
+                return "npm"
+        except Exception:
+            pass
+    if (root / "Cargo.toml").is_file():
+        return "cargo"
+    if (root / "go.mod").is_file():
+        return "go"
+    if (root / "Makefile").is_file():
+        try:
+            if "test:" in (root / "Makefile").read_text(encoding="utf-8", errors="replace"):
+                return "make"
+        except OSError:
+            pass
+    return None
+
+
+def run_tests(root: Path, runner: str = "", timeout: int = 300) -> TestRun:
+    root = Path(root)
+    kind = runner or detect_test_runner(root) or ""
+    t0 = time.time()
+    if not kind:
+        return TestRun(False, "", -1, ("Не нашёл тестовый раннер. Ищи pytest/npm/cargo/go/make "
+                                       "или создай tests/."), 0.0)
+    cmds = {
+        "pytest": [sys.executable, "-m", "pytest", "-q", "--maxfail=5"],
+        "npm": ["npm", "test", "--silent"],
+        "cargo": ["cargo", "test", "--quiet"],
+        "go": ["go", "test", "./..."],
+        "make": ["make", "test"],
+    }
+    cmd = cmds.get(kind)
+    if not cmd:
+        return TestRun(False, kind, -1, f"Неизвестный раннер {kind}", 0.0)
+    try:
+        res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True,
+                             timeout=timeout, stdin=subprocess.DEVNULL,
+                             encoding="utf-8", errors="replace")
+        out = ((res.stdout or "") + (res.stderr or "")).strip()
+        out = out if len(out) < 20_000 else out[:10_000] + "\n… [обрезано] …\n" + out[-9_000:]
+        return TestRun(res.returncode == 0, kind, res.returncode, out, time.time() - t0)
+    except FileNotFoundError:
+        return TestRun(False, kind, 127, f"{cmd[0]} не найден в PATH.", time.time() - t0)
+    except subprocess.TimeoutExpired:
+        return TestRun(False, kind, 124, f"Тесты превысили таймаут {timeout} с.", time.time() - t0)
+    except Exception as e:  # noqa: BLE001
+        return TestRun(False, kind, 1, str(e), time.time() - t0)
+
+
+# ---------------------------------------------------------------- зависимости --
+@dataclass
+class DepInfo:
+    name: str
+    spec: str
+    installed: Optional[str]
+    ok: bool
+
+
+def requirement_names(text: str) -> List[Tuple[str, str]]:
+    """Парсит requirements.txt / pyproject deps в список (имя, спецификация)."""
+    out: List[Tuple[str, str]] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith(("#", "-", "git+", "http")):
+            continue
+        s = s.split(";")[0].split("#")[0].strip()
+        m = re.match(r"^([A-Za-z0-9_.\-]+)\s*(.*)$", s)
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def parse_project_requirements(root: Path) -> List[Tuple[str, str]]:
+    root = Path(root)
+    req = root / "requirements.txt"
+    if req.is_file():
+        try:
+            return requirement_names(req.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
+            if m:
+                items = re.findall(r"[\"']([^\"']+)[\"']", m.group(1))
+                return requirement_names("\n".join(items))
+        except OSError:
+            pass
+    return []
+
+
+def installed_version(name: str) -> Optional[str]:
+    try:
+        import importlib.metadata as md
+        return md.version(name)
+    except Exception:
+        return None
+
+
+def dependencies_report(root: Path) -> List[DepInfo]:
+    out: List[DepInfo] = []
+    for name, spec in parse_project_requirements(root):
+        ver = installed_version(name)
+        out.append(DepInfo(name, spec, ver, ver is not None))
+    return out
+
+
+# ------------------------------------------------------------------ статистика --
+@dataclass
+class ProjectStats:
+    files: int
+    lines: int
+    code_lines: int
+    comment_lines: int
+    blank_lines: int
+    by_ext: List[Tuple[str, int, int]]
+    largest: List[Tuple[str, int]]
+
+
+def _count_lines(path: Path) -> Tuple[int, int, int]:
+    """(всего строк, непустых строк, комментариев) для текстового файла."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            total = code = comments = 0
+            for ln in fh:
+                total += 1
+                s = ln.strip()
+                if not s:
+                    continue
+                code += 1
+                if s.startswith(("#", "//", "/*", "*", "--", ";")):
+                    comments += 1
+        return total, code, comments
+    except OSError:
+        return 0, 0, 0
+
+
+def project_stats(root: Path, max_files: int = 5000) -> ProjectStats:
+    skip = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next",
+            "target", ".mypy_cache", ".pytest_cache", ".tox", ".idea", "coverage"}
+    ext_stat: Dict[str, List[int]] = {}
+    largest: List[Tuple[str, int]] = []
+    files = total_lines = code_lines = comment_lines = 0
+    for cur, dnames, fnames in os.walk(root):
+        dnames[:] = [d for d in dnames if d not in skip]
+        for fn in fnames:
+            f = Path(cur) / fn
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            largest.append((str(f), size))
+            if size > 2_000_000:
+                continue
+            total, code, comments = _count_lines(f)
+            if not total:
+                continue
+            files += 1
+            total_lines += total
+            code_lines += code
+            comment_lines += comments
+            e = f.suffix.lower() or "(без расширения)"
+            bucket = ext_stat.setdefault(e, [0, 0])
+            bucket[0] += 1
+            bucket[1] += total
+            if files >= max_files:
+                break
+        if files >= max_files:
+            break
+    largest.sort(key=lambda x: -x[1])
+    by_ext = sorted([(e, v[0], v[1]) for e, v in ext_stat.items()], key=lambda x: -x[2])[:12]
+    return ProjectStats(files, total_lines, code_lines, comment_lines,
+                        total_lines - code_lines, by_ext, largest[:8])
+
+
+def stats_as_text(s: ProjectStats, workspace: Path) -> str:
+    out = [f"Файлов с кодом: {s.files}",
+           f"Всего строк: {s.lines} (код/непустые: {s.code_lines}, комментарии: {s.comment_lines})",
+           "По расширениям:"]
+    for ext, n, lines in s.by_ext:
+        out.append(f"  {ext:<14} {n:>5} файлов  {lines:>8} строк")
+    if s.largest:
+        out.append("Самые большие файлы:")
+        for p, size in s.largest[:5]:
+            try:
+                rel = str(Path(p).relative_to(workspace)).replace("\\", "/")
+            except ValueError:
+                rel = p
+            out.append(f"  {rel}: {fmt_bytes(size)}")
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ отчёты ---
+def health_report(root: Path) -> str:
+    """Комплексный отчёт: проект, git, тесты, зависимости, секреты, статистика."""
+    root = Path(root)
+    parts: List[str] = [f"# Отчёт о проекте\n\nПапка: {root}"]
+    prof = project_profile(root)
+    parts.append("## Профиль\n" + prof.as_text())
+    if git_available(root):
+        info = git_info(root)
+        parts.append(f"## Git\nВетка: {info['branch'] or '?'}, изменённых файлов: {info['dirty']}"
+                     + (f"\nПоследний коммит: {info['last']}" if info["last"] else ""))
+    runner = detect_test_runner(root)
+    parts.append("## Тесты\n" + (f"Раннер: {runner} (запуск /test или run_tests)" if runner
+                                  else "Тесты не обнаружены."))
+    deps = dependencies_report(root)
+    if deps:
+        missing = [d.name for d in deps if not d.ok]
+        parts.append(f"## Зависимости\nВсего: {len(deps)}, не установлено: "
+                     + (", ".join(missing) if missing else "нет"))
+    secrets = scan_secrets(root, limit=30)
+    parts.append(f"## Секреты\nНайдено подозрительных мест: {len(secrets)}")
+    st = project_stats(root)
+    parts.append("## Статистика\n" + stats_as_text(st, root))
+    return "\n\n".join(parts)
 
 
 # --------------------------------------------------------------------------- #
@@ -3907,18 +6134,24 @@ class ChatSession:
 
 
 def _read_multiline(first: str) -> str:
-    lines = []
+    """Собирает многострочный ввод: строка с «\\» в конце или тройные кавычки."""
+    lines: List[str] = []
     line = first
-    in_fence = first.startswith('"""') or first.startswith("'''")
+    triple_sq = chr(39) * 3
+    triple_dq = chr(34) * 3
+    in_fence = first.startswith(triple_dq) or first.startswith(triple_sq)
     fence = first[:3] if in_fence else ""
     if in_fence:
         rest = first[3:]
         if rest.endswith(fence) and len(rest) >= 3:
             return rest[:-3]
         lines.append(rest)
+    else:
+        # «строка\» на первом вводе — тоже приглашение продолжить ввод
+        lines.append(first[:-1] if first.endswith("\\") else first)
     while True:
         try:
-            nxt = input(f"{C.GREY}… {C.RESET}")
+            nxt = input("%s… %s" % (C.GREY, C.RESET))
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -3929,12 +6162,15 @@ def _read_multiline(first: str) -> str:
             lines.append(nxt)
         else:
             if line.endswith("\\"):
-                lines[-1] = lines[-1][:-1] if lines else ""
                 lines.append(nxt)
                 line = nxt
                 continue
             lines.append(nxt)
             break
+    if not in_fence:
+        # последняя строка тоже могла закончиться «\» — убираем хвост
+        while lines and lines[-1].endswith("\\"):
+            lines[-1] = lines[-1][:-1]
     return "\n".join(lines)
 
 
@@ -4114,6 +6350,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="заново выбрать папку программы и выполнить настройку")
     ap.add_argument("--no-bootstrap", action="store_true",
                     help="не ставить зависимости и не прописывать команду stai")
+    ap.add_argument("--sandbox", action="store_true",
+                    help="запретить агенту трогать файлы вне рабочей папки")
+    ap.add_argument("--readonly", action="store_true",
+                    help="только чтение: запретить любые правки и команды")
+    ap.add_argument("--max-result", type=int, default=MAX_TOOL_RESULT,
+                    help="предел символов в результате инструмента (по умолчанию 200000)")
+    ap.add_argument("--profile", default="", metavar="ИМЯ",
+                    help="применить сохранённый профиль параметров")
+    ap.add_argument("--init", default="", metavar="ШАБЛОН",
+                    help="scaffold проекта (" + ", ".join(TEMPLATES) + ") и выход; "
+                         "необязательно --name")
+    ap.add_argument("--name", default="", help="имя проекта для --init")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="выполнить задачу один раз без интерактивного чата")
+    ap.add_argument("--prompt", default="", metavar="ТЕКСТ",
+                    help="задача для --dry-run (иначе берётся из stdin)")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     args = ap.parse_args(argv)
 
@@ -4126,6 +6378,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Mascot.tty = bool(_live_terminal()) and Mascot.enabled
 
     banner()
+
+    # --- scaffold без модели и без настройки папки программы ---------------
+    if args.init:
+        target_dir = Path(args.cwd or ".").expanduser().resolve()
+        try:
+            n = scaffold_template(args.init, args.name or target_dir.name, target_dir)
+        except (ValueError, OSError) as e:
+            err(str(e))
+            return 2
+        ok(f"Шаблон {args.init}: создано файлов {n} в {target_dir}")
+        return 0
+
     if Mascot.enabled:
         Mascot.intro()
 
@@ -4173,6 +6437,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg["hf_token"] = args.token
     if args.yes:
         cfg["approve"] = False
+
+    if args.profile:
+        prof = apply_profile(P, args.profile)
+        if prof is None:
+            warn(f"Профиль «{args.profile}» не найден — использую текущие настройки.")
+        else:
+            cfg.update(prof)
+            ok(f"Применён профиль «{args.profile}».")
 
     note(f"Папка программы: {P['home']}")
     if args.model and not re.match(r"^(https?://|[\w.-]+/[\w.-]+$)", args.model, re.I):
@@ -4250,19 +6522,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # 5) чат ----------------------------------------------------------------
     journal = UndoJournal(P["undo"])
-    tools = AgentTools(workdir, journal, approve=bool(cfg.get("approve", True)))
-    client = ChatClient(srv.base, cfg.get("api_key", ""), temperature=args.temperature)
+    tools = AgentTools(workdir, journal, approve=bool(cfg.get("approve", True)),
+                       home=P["home"], sandbox=bool(args.sandbox),
+                       max_result=max(1000, int(args.max_result or MAX_TOOL_RESULT)))
+    if args.readonly:
+        tools.readonly = True
+        tools.approve = False
+    client = ChatClient(srv.base, cfg.get("api_key", ""),
+                        temperature=float(cfg.get("temperature") or args.temperature))
     session = ChatSession(client, tools, cfg, srv, model_path)
     tools.on_approve = session._ask_approval
+
+    # 5.5) режим «одна задача и выход» (--dry-run / --prompt)
+    if args.dry_run or args.prompt:
+        task = args.prompt
+        if not task and not sys.stdin.isatty():
+            task = sys.stdin.read().strip()
+        if not task:
+            err("Для --dry-run нужна задача: --prompt \"текст\" или текст в stdin.")
+            srv.stop()
+            return 2
+        rule("Запуск задачи без чата")
+        note(f"Задача: {_clip(task, 300)}")
+        try:
+            session.send(task)
+        except KeyboardInterrupt:
+            print()
+            warn("Прервано.")
+        finally:
+            srv.stop()
+        return 0
+
     rule("Чат с агентом")
     note(f"Рабочая папка: {C.BOLD}{workdir}{C.RESET}")
-    note(f"Подтверждения правок: {'ДА' if tools.approve else 'нет (--yes)'} — меняется /yes, /ask")
+    extra = []
+    if tools.sandbox:
+        extra.append("песочница")
+    if tools.readonly:
+        extra.append("только чтение")
+    note(f"Подтверждения правок: {'ДА' if tools.approve else 'нет (--yes)'} — меняется /yes, /ask"
+         + (f"; режим: {', '.join(extra)}" if extra else ""))
     try:
         repl(session)
     finally:
         print()
         note("Останавливаю llama-server…")
         srv.stop()
+        session._autosave("закрытие")
         ok("Готово. До встречи!")
     return 0
 
