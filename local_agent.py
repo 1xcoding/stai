@@ -14,7 +14,7 @@ local_agent.py - локальный движок LLM с ИИ-агентом в �
        grep / run_shell / web_fetch / todo_write
      Все изменения файлов записываются в журнал и откатываются командой /undo.
 
-Зависимости: только стандартная библиотека Python 3.9+ (Windows / Linux / macOS).
+Зависимости: только стандартная библиотека Python 3.8+ (Windows / Linux / macOS).
 Необязательные пакеты (psutil, certifi) ставятся автоматически при первом запуске.
 
 Запуск ОДНОЙ командой:
@@ -77,7 +77,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 # --------------------------------------------------------------------------- #
 
 APP_NAME = "local-agent"
-VERSION = "0.1"
+VERSION = "2.0"
 USER_AGENT = f"{APP_NAME}/{VERSION} (+python urllib)"
 IS_WINDOWS = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
@@ -548,10 +548,72 @@ class MascotAnim:
 #                ДОМАШНЯЯ ДИРЕКТОРИЯ: ВСЁ ПРОГРАММЫ В ОДНОМ МЕСТЕ
 # --------------------------------------------------------------------------- #
 
-HOME_POINTER = Path(__file__).resolve().parent / ".local-agent-home.json"
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> Path:
+    """Папка программы: каталог exe в сборке, каталог скрипта в исходниках."""
+    if IS_FROZEN:
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def main_script_path() -> Path:
+    """Что запускать повторно/прописывать в launcher: exe или local_agent.py."""
+    return Path(sys.executable).resolve() if IS_FROZEN else Path(__file__).resolve()
+
+
+HOME_POINTER = app_dir() / ".local-agent-home.json"
 HOME_DIR_MARKERS = ("llama.cpp", "models", "tmp", "undo", "config.json", "venv")
-SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+SCRIPTS_DIR = app_dir() / "scripts"
 STAI_SHIM_MARK = ".stai-shim.json"
+
+# Встроенный шаблон launcher'а: нужен, когда scripts/stai.py отсутствует
+# (запуск одним файлом). Логика поиска local_agent.py совпадает с scripts/stai.py.
+LAUNCHER_TEMPLATE = '''#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""stai - точка входа команды `stai` (сгенерировано local_agent.py)."""
+from __future__ import annotations
+import json, os, runpy, sys
+from pathlib import Path
+HERE = Path(__file__).resolve()
+def _candidates():
+    out = []
+    for env_name in ("LOCAL_AGENT_MAIN", "LOCAL_AGENT_SCRIPT"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            out.append(Path(val).expanduser())
+    try:
+        state = json.loads((HERE.parent.parent / "state.json").read_text(encoding="utf-8"))
+        if isinstance(state, dict):
+            saved = str(state.get("main_script") or "").strip()
+            if saved:
+                out.append(Path(saved).expanduser())
+    except Exception:
+        pass
+    bases = [Path.cwd(), HERE.parent, HERE.parent.parent,
+             HERE.parent.parent.parent, HERE.parent.parent.parent.parent]
+    for base in bases:
+        for depth in range(4):
+            out.append(base.joinpath(*([".."] * depth)) / "local_agent.py")
+    return out
+main_script = None
+for cand in _candidates():
+    try:
+        if cand.is_file():
+            main_script = cand.resolve()
+            break
+    except OSError:
+        continue
+if main_script is None:
+    sys.stderr.write("Не найден local_agent.py. Укажите: LOCAL_AGENT_MAIN=/путь/local_agent.py\\n")
+    raise SystemExit(2)
+sys.argv = [str(main_script), *sys.argv[1:]]
+try:
+    runpy.run_path(str(main_script), run_name="__main__")
+except KeyboardInterrupt:
+    raise SystemExit(130)
+'''
 VENV_EXE_WIN = ("Scripts", "python.exe")
 VENV_EXE_POSIX = ("bin", "python")
 ALIAS_UNIX_NAMES = ("stai", "stai.sh")
@@ -585,7 +647,7 @@ def default_home() -> Path:
 
 def portable_home() -> Path:
     """Домашняя папка рядом со скриптом (режим «на флешке»)."""
-    return Path(__file__).resolve().parent / APP_NAME
+    return app_dir() / APP_NAME
 
 
 def candidate_homes() -> List[Path]:
@@ -944,8 +1006,13 @@ def bootstrap(P: Dict[str, Path], auto: bool = True) -> None:
              f"{sys.version_info.major}.{sys.version_info.minor}. Продолжаю на stdlib.")
 
     state = load_state(P)
-    state["main_script"] = str(Path(__file__).resolve())
+    state["main_script"] = str(main_script_path())
     save_state(P, state)
+
+    if IS_FROZEN:
+        # в exe уже лежит интерпретатор и все модули: venv/pip не нужны
+        bootstrap_frozen(P)
+        return
 
     # venv уже есть, а мы не в нём — сразу перезапускаемся в нём
     existing_venv = venv_python(P)
@@ -997,7 +1064,7 @@ def bootstrap(P: Dict[str, Path], auto: bool = True) -> None:
         "initialized": True,
         "python": sys.executable,
         "venv": str(P["venv"]) if got_venv else "",
-        "main_script": str(Path(__file__).resolve()),
+        "main_script": str(main_script_path()),
         "alias": bool(alias_ok or st.get("alias")),
         "initialized_at": datetime.now().isoformat(timespec="seconds"),
     })
@@ -1012,8 +1079,40 @@ def bootstrap(P: Dict[str, Path], auto: bool = True) -> None:
         print(f"  {C.GREY}{' '.join(launch_cmd())}{C.RESET}")
 
 
+def bootstrap_frozen(P: Dict[str, Path]) -> None:
+    """Настройка для собранного exe: без venv и pip, только alias и окружение."""
+    alias_ok = False
+    try:
+        alias_ok = register_alias(P)
+    except Exception as e:
+        warn(f"Не удалось прописать команду stai: {e}")
+    try:
+        setup_shell_env(P)
+    except Exception as e:
+        warn(f"Не удалось настроить окружение оболочки: {e}")
+    st = load_state(P)
+    st.update({
+        "initialized": True,
+        "python": "",
+        "venv": "",
+        "main_script": str(main_script_path()),
+        "alias": bool(alias_ok or st.get("alias")),
+        "initialized_at": datetime.now().isoformat(timespec="seconds"),
+    })
+    save_state(P, st)
+    print()
+    if alias_ok:
+        ok("Настройка завершена. Запуск из любого каталога: " + C.BOLD + "stai" + C.RESET)
+        print(f"  {C.GREY}Если в текущем терминале команда не видна — откройте новое окно.{C.RESET}")
+    else:
+        warn("Команда stai не прописана. Запасной запуск одной командой:")
+        print(f"  {C.GREY}{' '.join(launch_cmd())}{C.RESET}")
+
+
 def relaunch_in_venv(P: Dict[str, Path], venv_py: Path) -> None:
     """Перезапуск того же скрипта интерпретатором из venv (без зацикливания)."""
+    if IS_FROZEN:
+        return  # собранная программа уже содержит всё нужное
     target = Path(__file__).resolve()
     # --home передаём только если папку задали явно/запомнили, иначе
     # перезапуск мог бы принять временное значение за пользовательский выбор
@@ -1039,6 +1138,8 @@ def launcher_script(P: Dict[str, Path]) -> Path:
 
 def launch_cmd() -> List[str]:
     """Резервная команда на случай, если алиас не прописался."""
+    if IS_FROZEN:
+        return [str(main_script_path())]
     if IS_WINDOWS:
         return [sys.executable, str(Path(__file__).resolve())]
     py = sys.executable or "python3"
@@ -1056,6 +1157,42 @@ def _resolve_python_for_alias(P: Dict[str, Path], recorded: str = "") -> str:
     return sys.executable or "python3"
 
 
+def _install_frozen_launchers(P: Dict[str, Path]) -> List[Path]:
+    """Собранная программа (exe) не нуждается в Python — шимы зовут сам exe."""
+    exe = str(main_script_path())
+    made: List[Path] = []
+    if IS_WINDOWS:
+        cmd = P["home"] / "stai.cmd"
+        cmd.write_text(
+            "@echo off\r\n"
+            "rem local-agent launcher (autogenerated)\r\n"
+            f'"{exe}" %*\r\n',
+            encoding="ascii", newline="")
+        made.append(cmd)
+        ps1 = P["home"] / "stai.ps1"
+        ps1.write_text(
+            "# local-agent launcher (autogenerated)\n"
+            f'& "{exe}" @args\n'
+            "exit $LASTEXITCODE\n",
+            encoding="utf-8-sig")
+        made.append(ps1)
+    else:
+        sh = P["home"] / "stai.sh"
+        sh.write_text(
+            "#!/bin/sh\n# local-agent launcher (autogenerated)\n"
+            f'exec "{exe}" "$@"\n',
+            encoding="utf-8")
+        try:
+            sh.chmod(0o755)
+        except OSError:
+            pass
+        made.append(sh)
+    st = load_state(P)
+    st["main_script"] = exe
+    save_state(P, st)
+    return made
+
+
 def install_launchers(P: Dict[str, Path], python_exe: str) -> List[Path]:
     """Создаёт файлы-шорткаты (stai.cmd / stai.ps1 / stai.sh) в папке программы."""
     scripts = P["home"] / "scripts"
@@ -1063,15 +1200,16 @@ def install_launchers(P: Dict[str, Path], python_exe: str) -> List[Path]:
         scripts.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise RuntimeError(f"Нет доступа к {scripts}: {e}") from e
+    if IS_FROZEN:
+        return _install_frozen_launchers(P)
     launcher = scripts / "stai.py"
     src = SCRIPTS_DIR / "stai.py"
     if src.resolve() != launcher.resolve():
         if src.is_file():
             shutil.copy2(src, launcher)
-        else:
-            bundled = launcher if launcher.is_file() else None
-            if bundled is None:
-                raise RuntimeError(f"Не найден шаблон {src} — не из чего создать launcher.")
+        elif not launcher.is_file():
+            # одного файла достаточно: пишем встроенный шаблон
+            launcher.write_text(LAUNCHER_TEMPLATE, encoding="utf-8")
     made: List[Path] = []
     if IS_WINDOWS:
         cmd = P["home"] / "stai.cmd"
@@ -1101,7 +1239,7 @@ def install_launchers(P: Dict[str, Path], python_exe: str) -> List[Path]:
             pass
         made.append(sh)
     st = load_state(P)
-    st["main_script"] = str(Path(__file__).resolve())
+    st["main_script"] = str(main_script_path())
     save_state(P, st)
     return made
 
@@ -1276,7 +1414,7 @@ def register_alias(P: Dict[str, Path], quiet: bool = False) -> bool:
                 try:
                     (target_dir / STAI_SHIM_MARK).write_text(
                         json.dumps({"shim": str(dest),
-                                    "source": str(Path(__file__).resolve()),
+                                    "source": str(main_script_path()),
                                     "home": str(P["home"]),
                                     "updated": datetime.now().isoformat(timespec="seconds")},
                                    ensure_ascii=False, indent=2),
@@ -1284,8 +1422,9 @@ def register_alias(P: Dict[str, Path], quiet: bool = False) -> bool:
                 except OSError:
                     pass
                 st = load_state(P)
-                st.update({"alias": True, "alias_kind": "path", "alias_path": str(dest),
-                           "python": python_exe})
+                st.update({"alias": True, "alias_kind": "path", "alias_path": str(dest)})
+                if not IS_FROZEN:
+                    st["python"] = python_exe
                 save_state(P, st)
                 if not quiet:
                     ok(f"Команда {C.BOLD}stai{C.RESET} прописана: {dest}"
@@ -1309,8 +1448,9 @@ def register_alias(P: Dict[str, Path], quiet: bool = False) -> bool:
         else:
             added = ensure_dir_in_user_path(plugin_dir)
             st = load_state(P)
-            st.update({"alias": True, "alias_kind": "plugin", "alias_path": str(dest2),
-                       "python": python_exe})
+            st.update({"alias": True, "alias_kind": "plugin", "alias_path": str(dest2)})
+            if not IS_FROZEN:
+                st["python"] = python_exe
             save_state(P, st)
             if not quiet:
                 ok(f"Команда {C.BOLD}stai{C.RESET} прописана: {dest2}")
@@ -1362,7 +1502,7 @@ def setup_shell_env(P: Dict[str, Path]) -> None:
 
     state0 = load_state(P)
     if not state0.get("main_script"):
-        state0["main_script"] = str(Path(__file__).resolve())
+        state0["main_script"] = str(main_script_path())
         save_state(P, state0)
 
     block = "\n".join([
@@ -1393,7 +1533,7 @@ def setup_shell_env(P: Dict[str, Path]) -> None:
 
     # копия .cmd рядом со скриптом — работает как fallback в PATH-папках
     try:
-        twin = Path(__file__).resolve().parent / "stai.cmd"
+        twin = app_dir() / "stai.cmd"
         if cmd_path.is_file() and twin != cmd_path:
             shutil.copy2(cmd_path, twin)
     except OSError:
@@ -2569,15 +2709,17 @@ class UndoJournal:
             warn(f"Журнал правок: {e}")
 
     def flush(self) -> None:
-        """Сохраняет накопленные записи; все правки одного хода = одна группа отката."""
+        """Сохраняет накопленные записи; все правки одного хода = одна группа отката.
+
+        Группа берётся из записи (ставится в record() из journal.group, который
+        синхронизируется с AgentTools.new_turn), поэтому /undo откатывает только
+        последний ход, а не все ходы подряд.
+        """
         with self._lock:
             pending, self._pending = self._pending, []
         if not pending:
             return
         try:
-            # одна группа на весь ход агента
-            for e in pending:
-                e["group"] = "turn"
             with open(self.log, "a", encoding="utf-8") as f:
                 for e in pending:
                     f.write(json.dumps(e, ensure_ascii=False) + "\n")
@@ -2665,6 +2807,11 @@ class AgentTools:
     # ----- инфраструктура -------------------------------------------------- #
     def new_turn(self) -> None:
         self.group = datetime.now().strftime("%H%M%S") + f"_{random.randint(0, 999):03d}"
+        # журнал пишет в ту же группу, иначе /undo не различает ходы
+        try:
+            self.journal.group = self.group
+        except Exception:
+            pass
 
     def _resolve(self, p: str) -> Path:
         if not p or not str(p).strip():

@@ -1,0 +1,93 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            artifact: stai-windows-x64
+            binary: dist/stai.exe
+          - name: linux-x64
+            os: ubuntu-latest
+            artifact: stai-linux-x64
+            binary: dist/stai
+          - name: macos-arm64
+            os: macos-latest
+            artifact: stai-macos-arm64
+            binary: dist/stai
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Self-test (stdlib only)
+        run: python tests/selftest.py
+
+      - name: Build
+        run: python -m PyInstaller --noconfirm --clean --distpath dist --workpath build packaging/stai.spec
+
+      - name: Smoke-test binary
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            Windows) BIN="dist/stai.exe" ;;
+            *)       BIN="dist/stai" ;;
+          esac
+          "$BIN" --version
+          "$BIN" --help > /dev/null
+          echo "built: $BIN"
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          exe=""
+          case "${{ runner.os }}" in
+            Windows) cp dist/stai.exe "release-assets/stai-${{ matrix.name }}.exe" ;;
+            *)       cp dist/stai "release-assets/stai-${{ matrix.name }}"; chmod +x "release-assets/stai-${{ matrix.name }}" ;;
+          esac
+          cp README.md release-assets/README.md
+          cp LICENSE release-assets/LICENSE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: attach to release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" assets/* --clobber
