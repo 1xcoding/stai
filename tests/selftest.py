@@ -55,9 +55,9 @@ def load_module():
 M = load_module()
 
 
-@check("version is 2.2")
+@check("version is 2.3.0")
 def _():
-    assert M.VERSION.startswith("2.2"), M.VERSION
+    assert M.VERSION == "2.3.0", M.VERSION
 
 
 @check("parse_tool_calls: basic")
@@ -185,10 +185,10 @@ def _():
     assert M.app_dir().is_dir()
 
 
-@check("single-file build in releases/2.2 matches root")
+@check("single-file build in releases/2.3 matches root")
 def _():
-    single = ROOT / "releases" / "2.2" / "local_agent.py"
-    assert single.is_file(), "нет releases/2.2/local_agent.py"
+    single = ROOT / "releases" / "2.3" / "local_agent.py"
+    assert single.is_file(), "нет releases/2.3/local_agent.py"
     assert single.read_bytes() == TARGET.read_bytes(), "single-file сборка устарела"
 
 

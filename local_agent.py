@@ -81,7 +81,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 # --------------------------------------------------------------------------- #
 
 APP_NAME = "local-agent"
-VERSION = "2.2"
+VERSION = "2.3.0"
 USER_AGENT = f"{APP_NAME}/{VERSION} (+python urllib)"
 IS_WINDOWS = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
