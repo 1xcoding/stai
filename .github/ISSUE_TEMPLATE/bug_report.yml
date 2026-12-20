@@ -1,0 +1,35 @@
+﻿name: Bug report
+description: Report a bug in stai
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect vs what happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: |
+        1. Run ...
+        2. Type ...
+        3. See ...
+  - type: input
+    id: version
+    attributes:
+      label: stai version
+      placeholder: "2.3.0 / commit hash"
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: "Windows 11 / Ubuntu 24.04 / macOS 14"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Paste relevant output (remove secrets/tokens).
+      render: text
