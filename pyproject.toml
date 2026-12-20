@@ -1,0 +1,29 @@
+﻿[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stai"
+version = "2.3.0"
+description = "Local terminal AI agent powered by llama.cpp"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "1xcoding" }]
+keywords = ["llm", "agent", "llama.cpp", "local", "cli"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Environment :: Console",
+]
+
+[project.scripts]
+stai = "local_agent:main"
+
+[tool.setuptools]
+py-modules = ["local_agent"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
