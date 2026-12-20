@@ -1559,7 +1559,7 @@ def setup_shell_env(P: Dict[str, Path]) -> None:
 DEFAULT_CONFIG: Dict[str, Any] = {
     "ctx": 0,           # 0 => llama-server возьмёт из модели (обычно 4096-32768)
     "threads": 0,       # 0 => авто (-1 у llama-server)
-    "gpu_layers": -1,   # -1 = авто; 0 = только CPU
+    "gpu_layers": "auto",   # "auto" = определить GPU/VRAM; число = явно (-1 все слои, 0 CPU)
     "approve": True,    # спрашивать разрешение на команды оболочки/запись
     "flash_attn": "auto",
     "no_mmap": False,
@@ -1832,7 +1832,7 @@ def load_session(P: Dict[str, Path], session_id: str) -> Optional[List[Dict[str,
         return None
 
 
-# ----------------------------------------------------------------- проф��ли ---
+# ----------------------------------------------------------------- профили ---
 def profiles_path(P: Dict[str, Path]) -> Path:
     return P["home"] / "profiles.json"
 
@@ -2349,7 +2349,11 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
     if "threads" in cfg:
         as_int("threads", 0, 1024, 0)
     if "gpu_layers" in cfg:
-        as_int("gpu_layers", -1, 1024, -1)
+        raw_gl = cfg.get("gpu_layers")
+        if isinstance(raw_gl, str) and raw_gl.strip().lower() == "auto":
+            cfg["gpu_layers"] = "auto"
+        else:
+            as_int("gpu_layers", -1, 1024, -1)
     if "port" in cfg:
         as_int("port", 0, 65535, 0)
     if "temperature" in cfg:
@@ -3300,6 +3304,305 @@ def _open_browser(url: str) -> bool:
 # --------------------------------------------------------------------------- #
 #                         LLAMA-SERVER: ПРОЦЕСС И API
 # --------------------------------------------------------------------------- #
+
+
+def _run_quiet(cmd: List[str], timeout: float = 6.0) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           encoding="utf-8", errors="replace")
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def _parse_int_bytes(text: str) -> int:
+    m = re.search(r"(\d[\d\s,._]*)", str(text))
+    if not m:
+        return 0
+    try:
+        return int(re.sub(r"[\s,._]", "", m.group(1)))
+    except Exception:
+        return 0
+
+
+def detect_gpus() -> List[Dict[str, Any]]:
+    """Best-effort GPU detection (no extra deps). Returns list of dicts with
+    name, vram_mb, vendor, integrated, source."""
+    gpus: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def add(name: str, vram_mb: int = 0, source: str = "") -> None:
+        name = " ".join(str(name).split()).strip()
+        if not name:
+            return
+        key = name.lower()
+        if key in seen:
+            # upgrade vram if we learned it
+            for g in gpus:
+                if g["name"].lower() == key and vram_mb > g.get("vram_mb", 0):
+                    g["vram_mb"] = vram_mb
+            return
+        seen.add(key)
+        low = name.lower()
+        integrated = any(x in low for x in (
+            "intel", "uhd", "iris", "hd graphics", "integrated",
+            "microsoft basic display", "llvmpipe", "software", "swiftshader",
+            "apple m",  # Apple Silicon is unified/integrated physically, but capable
+        ))
+        # Apple Silicon GPU is integrated but powerful; treat as discrete-capable.
+        apple_silicon = ("apple" in low and ("m1" in low or "m2" in low or "m3" in low or "m4" in low))
+        vendor = ""
+        if "nvidia" in low or "geforce" in low or "quadro" in low or "rtx" in low or "gtx" in low:
+            vendor = "nvidia"
+            integrated = False
+        elif "amd" in low or "radeon" in low:
+            vendor = "amd"
+            # Discrete AMD GPUs usually have RX/Pro/Instinct/Vega model numbers.
+            if re.search(r"\brx\s*\d|\bvega\s*\d|\bpro\s*w|instinct|\br\d\s*series", low):
+                integrated = False
+            elif "radeon(tm) graphics" in low or "radeon graphics" in low or "apu" in low:
+                integrated = True
+        elif "intel" in low:
+            vendor = "intel"
+            integrated = True
+        elif apple_silicon:
+            vendor = "apple"
+            integrated = False  # capable for offload
+        # Common iGPU names
+        if re.search(r"\b(uhd|iris|hd graphics|vega\s*\d+\s*graphics)\b", low) and not re.search(r"\brx\b", low):
+            if not apple_silicon:
+                integrated = True
+        gpus.append({
+            "name": name,
+            "vram_mb": int(vram_mb or 0),
+            "vendor": vendor,
+            "integrated": bool(integrated and not apple_silicon),
+            "apple_silicon": bool(apple_silicon),
+            "source": source,
+        })
+
+    # NVIDIA (best source for VRAM)
+    out = _run_quiet(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or "NVIDIA-SMI" in line.upper():
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if parts:
+            name = parts[0]
+            vram_mb = _parse_int_bytes(parts[1]) if len(parts) > 1 else 0
+            if name:
+                add(name, vram_mb, "nvidia-smi")
+
+    # Windows
+    if IS_WINDOWS:
+        # CIM/WMIC gives AdapterRAM (bytes) but it is often capped at 4GB for 32-bit field
+        ps = _run_quiet(["powershell", "-NoProfile", "-Command",
+                         "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"])
+        if ps:
+            try:
+                data = json.loads(ps)
+                items = data if isinstance(data, list) else [data]
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    name = str(it.get("Name") or "").strip()
+                    ram = it.get("AdapterRAM")
+                    vram_mb = 0
+                    if isinstance(ram, (int, float)) and ram > 0:
+                        vram_mb = int(ram / (1024 * 1024))
+                        # AdapterRAM is uint32 and overflows for >4GB cards; treat 4GB as unknown/min
+                        if vram_mb >= 4095:
+                            vram_mb = 0
+                    if name:
+                        add(name, vram_mb, "win32")
+            except Exception:
+                pass
+        if not gpus:
+            out = _run_quiet(["wmic", "path", "win32_VideoController", "get", "Name,AdapterRAM", "/format:csv"])
+            for line in out.splitlines():
+                line = line.strip()
+                if not line or line.lower().startswith("node,"):
+                    continue
+                parts = line.split(",")
+                if len(parts) >= 3:
+                    ram = _parse_int_bytes(parts[1])
+                    name = ",".join(parts[2:]).strip()
+                    vram_mb = int(ram / (1024 * 1024)) if ram > 0 else 0
+                    if vram_mb >= 4095:
+                        vram_mb = 0
+                    add(name, vram_mb, "wmic")
+
+    # macOS
+    if IS_MAC and not gpus:
+        out = _run_quiet(["system_profiler", "SPDisplaysDataType"])
+        name = ""
+        vram_mb = 0
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("Chipset Model:"):
+                name = line.split(":", 1)[1].strip()
+            elif line.startswith("VRAM") and ":" in line:
+                val = line.split(":", 1)[1].strip()
+                m = re.search(r"(\d+)", val)
+                if m:
+                    n = int(m.group(1))
+                    if "GB" in val.upper():
+                        n *= 1024
+                    vram_mb = n
+            elif line.startswith("Total Number of Cores") and name:
+                add(name, vram_mb, "system_profiler")
+                name, vram_mb = "", 0
+        if name:
+            add(name, vram_mb, "system_profiler")
+
+    # Linux
+    if IS_LINUX and not gpus:
+        out = _run_quiet(["lspci"])
+        for line in out.splitlines():
+            if "VGA compatible controller" in line or "3D controller" in line or "Display controller" in line:
+                name = line.split(":", 2)[-1].strip()
+                # strip vendor prefix noise
+                name = re.sub(r"^(VGA compatible controller|3D controller|Display controller):\s*", "", name)
+                add(name, 0, "lspci")
+        # AMD ROCm
+        out = _run_quiet(["rocm-smi", "--showproductname"])
+        for line in out.splitlines():
+            if "GPU" in line and ":" in line:
+                add(line.split(":", 1)[1].strip(), 0, "rocm-smi")
+
+    # Generic fallback: torch not available (no deps), skip.
+    return gpus
+
+
+def _system_ram_mb() -> int:
+    # Best-effort total RAM for unified-memory heuristics.
+    try:
+        if IS_WINDOWS:
+            out = _run_quiet(["powershell", "-NoProfile", "-Command",
+                              "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
+            n = _parse_int_bytes(out)
+            if n > 1024 * 1024:
+                return int(n / (1024 * 1024))
+        elif IS_LINUX:
+            txt = Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"MemTotal:\s+(\d+)\s+kB", txt)
+            if m:
+                return int(int(m.group(1)) / 1024)
+        elif IS_MAC:
+            out = _run_quiet(["sysctl", "-n", "hw.memsize"])
+            n = _parse_int_bytes(out)
+            if n > 1024 * 1024:
+                return int(n / (1024 * 1024))
+    except Exception:
+        pass
+    return 0
+
+
+def recommend_gpu_layers(cfg: Dict[str, Any], model_path: Optional[Path] = None,
+                         explicit: bool = False) -> Tuple[int, str]:
+    """Return (gpu_layers, reason). Respects explicit user choice."""
+    raw = cfg.get("gpu_layers", "auto")
+    # explicit CLI/config numeric value (not auto sentinel)
+    if explicit:
+        try:
+            v = int(raw)
+            return v, f"задано пользователем (--gpu-layers {v})"
+        except Exception:
+            pass
+    if isinstance(raw, str) and raw.strip().lower() not in ("auto", ""):
+        try:
+            v = int(raw.strip())
+            if not explicit:
+                # numeric string in config treated as explicit choice
+                # but default migration uses "auto"; keep backward compat
+                pass
+        except Exception:
+            pass
+    if isinstance(raw, int) and not explicit and raw != -1:
+        # A concrete numeric config value (0, 20, etc.) is respected.
+        return raw, f"задано в config.json (gpu_layers={raw})"
+    if isinstance(raw, str) and raw.strip().lower() not in ("auto", "-1", ""):
+        try:
+            v = int(raw.strip())
+            return v, f"задано в config.json (gpu_layers={v})"
+        except Exception:
+            raw = "auto"
+
+    # auto mode
+    gpus = detect_gpus()
+    if not gpus:
+        return 0, "GPU не обнаружена — использую CPU (gpu_layers=0)"
+
+    # Prefer discrete / apple silicon
+    best = None
+    for g in gpus:
+        if g.get("apple_silicon"):
+            best = g
+            break
+    if best is None:
+        for g in gpus:
+            if not g.get("integrated") and g.get("vendor") in ("nvidia", "amd"):
+                best = g
+                break
+    if best is None:
+        # only integrated
+        names = ", ".join(g["name"] for g in gpus[:2])
+        return 0, f"обнаружена только встроенная/базовая GPU ({names}) — использую CPU (gpu_layers=0)"
+
+    name = best["name"]
+    vram_mb = int(best.get("vram_mb") or 0)
+
+    # Apple Silicon: unified memory, usually fine to offload
+    if best.get("apple_silicon"):
+        ram_mb = _system_ram_mb()
+        if model_path and model_path.exists() and ram_mb:
+            model_mb = model_path.stat().st_size / (1024 * 1024)
+            budget = ram_mb * 0.55  # leave room for OS + context
+            if budget >= model_mb * 1.2 + 1024:
+                return -1, f"{name}: unified memory ~{ram_mb//1024} ГБ, модель помещается — gpu_layers=-1 (все слои на GPU)"
+            ratio = max(0.0, budget / max(model_mb, 1.0))
+            if ratio >= 0.75:
+                return -1, f"{name}: unified memory ~{ram_mb//1024} ГБ, оффлоад максимально возможный (gpu_layers=-1)"
+            if ratio >= 0.45:
+                layers = 20
+            elif ratio >= 0.25:
+                layers = 10
+            else:
+                layers = 0
+            return layers, f"{name}: unified memory ограничена (~{ram_mb//1024} ГБ), модель {model_mb/1024:.1f} ГБ — gpu_layers={layers}"
+        return -1, f"{name}: Apple Silicon GPU обнаружен — gpu_layers=-1"
+
+    # Discrete GPU with unknown VRAM
+    if vram_mb <= 0:
+        # If nvidia-smi not available but NVIDIA name present, be optimistic
+        return -1, f"{name}: дискретная GPU обнаружена (VRAM точно не определена) — gpu_layers=-1; если будет ошибка памяти, запустите с --gpu-layers 0"
+
+    # Discrete GPU with known VRAM
+    model_mb = (model_path.stat().st_size / (1024 * 1024)) if (model_path and model_path.exists()) else 0
+    if model_mb <= 0:
+        # no model yet; choose conservatively based on VRAM alone
+        if vram_mb >= 6144:
+            return -1, f"{name} ({vram_mb//1024} ГБ VRAM): дискретная GPU — gpu_layers=-1"
+        if vram_mb >= 4096:
+            return 20, f"{name} ({vram_mb/1024:.1f} ГБ VRAM): умеренный оффлоад — gpu_layers=20 (модель ещё не выбрана)"
+        return 0, f"{name} ({vram_mb} МБ VRAM): мало VRAM — gpu_layers=0"
+
+    reserve_mb = 1024  # OS/display/context overhead
+    budget_mb = max(0, vram_mb - reserve_mb)
+    ratio = budget_mb / model_mb
+    if ratio >= 1.15:
+        return -1, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — помещается, gpu_layers=-1"
+    if ratio >= 0.80:
+        return 24, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — VRAM впритык, частичный оффлоад gpu_layers=24"
+    if ratio >= 0.55:
+        return 16, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — частичный оффлоад gpu_layers=16"
+    if ratio >= 0.35:
+        return 8, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — малый оффлоад gpu_layers=8"
+    if ratio >= 0.18:
+        return 4, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — минимальный оффлоад gpu_layers=4"
+    return 0, f"{name} ({vram_mb/1024:.1f} ГБ VRAM), модель {model_mb/1024:.1f} ГБ — VRAM недостаточно, gpu_layers=0 (CPU)"
 
 
 def free_port() -> int:
@@ -6927,13 +7230,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                "  stai\n"
                "  stai --model https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF\n"
                "  stai --cwd C:/projects/app --yes --gpu-layers 99\n"
+               "  stai --gpu-layers auto                  # автоопределить GPU/VRAM\n"
+               "  stai --gpu-layers 0                     # принудительно CPU\n"
                "  stai --home D:/ai-check            # сменить общую папку программы\n"
                "  stai --set-home                    # заново выбрать папку и пересоздать настройку\n")
     ap.add_argument("--model", default="", help="URL Hugging Face или путь к .gguf")
     ap.add_argument("--cwd", default="", help="рабочая папка агента (по умолчанию текущая)")
     ap.add_argument("--yes", action="store_true", help="не спрашивать разрешений/подтверждений")
     ap.add_argument("--ctx", type=int, default=None, help="размер контекста")
-    ap.add_argument("--gpu-layers", type=int, default=None, help="слоёв на GPU (0 = CPU)")
+
+    def _gpu_layers_arg(v: str):
+        s = str(v).strip().lower()
+        if s == "auto":
+            return "auto"
+        try:
+            n = int(s)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError("ожидается целое число или 'auto'") from e
+        return n
+
+    ap.add_argument("--gpu-layers", type=_gpu_layers_arg, default=None,
+                    help="слои на GPU: число, -1=все, 0=CPU, auto=автоопределение (по умолчанию)")
     ap.add_argument("--threads", type=int, default=None, help="потоков CPU")
     ap.add_argument("--port", type=int, default=None, help="порт llama-server")
     ap.add_argument("--token", default="", help="HF-токен для gated-моделей")
@@ -7114,7 +7431,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
     workdir = workdir.resolve()
 
-    # 4) запуск llama-server ------------------------------------------------
+    # 3.5) Автовыбор GPU / VRAM ---------------------------------------------
+    cli_gpu = args.gpu_layers
+    explicit_gpu = cli_gpu is not None and str(cli_gpu).strip().lower() != "auto"
+    cfg_gl = cfg.get("gpu_layers", "auto")
+    cfg_is_auto = isinstance(cfg_gl, str) and str(cfg_gl).strip().lower() == "auto"
+    # --gpu-layers auto => force auto-detection even if config had a number
+    force_auto = isinstance(cli_gpu, str) and str(cli_gpu).strip().lower() == "auto"
+    gl, gl_reason = recommend_gpu_layers(
+        cfg,
+        model_path=model_path,
+        explicit=(explicit_gpu or (not cfg_is_auto and not force_auto)),
+    )
+    cfg["gpu_layers"] = int(gl)
+    if explicit_gpu:
+        note(f"GPU: задано вручную --gpu-layers {gl}")
+    elif cfg_is_auto or force_auto:
+        if int(gl) == 0:
+            warn(f"GPU/VRAM авто: {gl_reason}")
+        else:
+            ok(f"GPU/VRAM авто: {gl_reason}")
+    else:
+        note(f"GPU: {gl_reason}")
+
+    # 4) Запуск llama-server ------------------------------------------------
     rule("Запуск llama-server")
     srv = ServerProcess(inst, model_path, cfg)
     try:
@@ -7125,16 +7465,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ok(f"Процесс запущен (PID {srv.proc.pid if srv.proc else '?'}), порт {srv.port}")
     Mascot.run()          # маскот пробегает, пока грузится модель
     ok_ready = srv.wait_ready()
+    retried_cpu = False
     if not ok_ready:
+        tail = srv.log_tail(120)
         err("Модель не загрузилась. Последние строки лога:")
-        print(srv.log_tail(60))
+        print(tail)
         srv.stop()
-        if args.gpu_layers is None and (cfg.get("gpu_layers", -1) != 0):
-            warn("Частая причина — нехватка VRAM. Попробуйте --gpu-layers 0 (только CPU) "
-                 "или меньший квант модели.")
-        return 1
-    ok(f"Модель загружена. API: {srv.base}/v1  (совместим с OpenAI)")
-    Mascot.jump("proud")
+        oom_hint = bool(re.search(
+            r"(out of memory|cudaMalloc|cuda error|cuda out of memory|vram|hip error|"
+            r"vk::DeviceLostError|vulkan.*memory|ggml_backend_cuda_buffer_type_alloc_buffer|"
+            r"failed to alloc|insufficient memory|killed process|\\boom\\b|metal.*alloc)",
+            tail, re.I))
+        should_fallback = (not explicit_gpu) and cfg_is_auto and int(cfg.get("gpu_layers", 0)) != 0
+        if should_fallback:
+            reason = "нехватка VRAM/памяти GPU" if oom_hint else "автоподбор GPU не подошёл этой системе"
+            warn(f"Похоже, {reason}. Пробую перезапуск на CPU (gpu_layers=0)...")
+            cfg["gpu_layers"] = 0
+            srv = ServerProcess(inst, model_path, cfg)
+            try:
+                srv.start()
+                ok(f"Процесс llama-server (PID {srv.proc.pid if srv.proc else '?'}), порт {srv.port}, режим CPU")
+                Mascot.run()
+                ok_ready = srv.wait_ready()
+            except Exception as e:
+                err(f"Повторный запуск на CPU не удался: {e}")
+                ok_ready = False
+            if ok_ready:
+                retried_cpu = True
+                ok(f"Модель запущена на CPU (fallback). API: {srv.base}/v1  (совместимо с OpenAI)")
+                Mascot.jump("proud")
+            else:
+                err("Модель не загрузилась даже в CPU-режиме. Смотри лог:")
+                print(srv.log_tail(80))
+                srv.stop()
+                return 1
+        if not ok_ready and not retried_cpu:
+            if args.gpu_layers is None and int(cfg.get("gpu_layers", 0)) != 0:
+                warn("Если это нехватка VRAM: запусти с --gpu-layers 0 (только CPU) или выбери меньшую модель.")
+            elif oom_hint:
+                warn("Похоже на нехватку VRAM. Попробуй --gpu-layers 0 или меньшую модель.")
+            return 1
+    if ok_ready and not retried_cpu:
+        ok(f"Модель загружена. API: {srv.base}/v1  (совместимо с OpenAI)")
+        Mascot.jump("proud")
 
     if args.server_only:
         note("Режим --server-only: Ctrl+C — остановить сервер.")
